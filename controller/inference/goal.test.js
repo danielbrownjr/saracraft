@@ -1,3 +1,4 @@
+import { confirmationId, PlanConfirmation } from './confirmation.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { goalRequest, planPrompt, runGoal, formatReply, planConflict } from './goal.js'
@@ -8,7 +9,7 @@ function fixture(output = {plan:['come','look']}) {
   const ac = new AbortController()
   const actions = [], replies = [], events = [], prompts = []
   const run = overrides => runGoal({
-    request:'test', signal:ac.signal, current:()=>true, observe:()=>state,
+    request:'test', confirmation:{offer:async()=> 'CONFIRMED'}, signal:ac.signal, current:()=>true, observe:()=>state,
     provider:{plan:async p=>{ prompts.push(p); return output }},
     execute:async text=>{ actions.push(text); return {state:'COMPLETED'} },
     reply:t=>replies.push(t), report:(event,data)=>events.push({event,...data}), ...overrides
@@ -169,4 +170,61 @@ test('veto rejects entire conflicting proposal before dispatch and permits indep
     ['Never follow. Approach instead',['come']],['Approach but do not grab the item',['come']],
     ['Please do not move!',['stop']],['Don’t forget to face me',['look']]
   ]) assert.equal(planConflict(request,plan),null)
+})
+
+test('saved immutable plan is the only executable sequence, even after provider mutation',async()=>{
+  const proposal = {plan:['collect','look','follow']}
+  const f = fixture(proposal)
+  const confirmation = new PlanConfirmation()
+  let show
+  const shown = new Promise(resolve=>{show=resolve})
+  const run = f.run({request:'pick up the pearl, turn to me and follow',confirmation,reply:show})
+  const preview = await shown
+  assert.match(preview,/can't target specific items.*nearest eligible drop then face you once then follow you continuously/)
+  assert.ok(!preview.includes('pearl') && preview.length<=240)
+  const id = confirmationId(preview.match(/!sara confirm [a-f0-9]+/)[0])
+  proposal.plan.splice(0,3,'come')
+  assert.deepEqual(f.actions,[])
+  assert.equal(confirmation.confirm(id),true)
+  assert.equal(confirmation.confirm(id),false)
+  await run
+  assert.deepEqual(f.actions,['!sara collect','!sara look','!sara follow'])
+  assert.equal(f.prompts.length,1)
+  assert.ok(!JSON.stringify(f.events).includes(id))
+})
+
+test('missing confirmation channel and failed preview cannot authorize anything',async()=>{
+  for(const confirmation of [undefined,new PlanConfirmation()]){
+    const f=fixture()
+    await f.run({confirmation,reply:()=>{throw Error('unavailable')}})
+    assert.deepEqual(f.actions,[])
+    assert.equal(f.events.at(-1).reason,'PREVIEW_FAILED')
+  }
+})
+
+test('standalone inferred halt bypasses unrelated veto and loss of observations while awaiting inference',async()=>{
+  for(const request of ['Break off pursuit','stop moving','do not follow']){
+    const f=fixture({plan:['stop']})
+    await f.run({request,confirmation:undefined,observe:()=>f.prompts.length ? null : state})
+    assert.deepEqual(f.actions,['!sara stop'])
+    assert.deepEqual(f.replies,['Halt acknowledged. Physical stop unverified.'])
+    assert.ok(f.events.some(e=>e.event==='inferred_stop'))
+    assert.ok(!f.events.some(e=>e.event==='plan_pending'))
+  }
+})
+
+test('expiry and cancellation consume an open plan even when a timer callback is delayed',async()=>{
+  let now=1
+  const c=new PlanConfirmation(()=>now)
+  const ac=new AbortController()
+  let token
+  const send=text=>{token=text.match(/!sara confirm ([0-9a-f]+)/)[1]}
+  const expired=c.offer(['look'],ac.signal,send)
+  now+=60000
+  assert.equal(c.confirm(token),false)
+  assert.equal(await expired,'PLAN_EXPIRED')
+  const cancelled=c.offer(['come'],ac.signal,send)
+  ac.abort()
+  assert.equal(c.confirm(token),false)
+  assert.equal(await cancelled,'CANCELLED')
 })

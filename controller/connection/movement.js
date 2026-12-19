@@ -5,6 +5,7 @@ import { assessNavigation, NavigationSafetyMonitor } from '../navigation/safety.
 import pathfinder from 'mineflayer-pathfinder'
 import { createTelemetry, isWater } from './telemetry.js'
 import { commanderFailure, inventoryCounts, droppedItem, nearestDrop, observeGameplay, statusText, facing } from './gameplay.js'
+import { confirmationId, PlanConfirmation } from '../inference/confirmation.js'
 import { goalRequest, runGoal } from '../inference/goal.js'
 import { isCommandCandidate, observeChatWire } from './chat-admission.js'
 
@@ -15,7 +16,7 @@ export { isWater }
 
 export function commandEnvelope(packet, commanderUuid) {
   if (packet?.authenticated !== true || normalizeUuid(packet.sender) !== normalizeUuid(commanderUuid) ||
-      !(movementCommands.has(parseCommand(packet.plainMessage)?.kind) || goalRequest(packet.plainMessage))) return null
+      !(movementCommands.has(parseCommand(packet.plainMessage)?.kind) || goalRequest(packet.plainMessage) || confirmationId(packet.plainMessage))) return null
   return normalizeTrustedChat({ senderUuid: commanderUuid, text: packet.plainMessage,
     isPlayerChat: true, serverAuthenticated: true, senderIdentityResolved: true })
 }
@@ -363,6 +364,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     const task = active
     if (task && !task.partial && !task.follow && !task.collect && bot.entity?.position?.distanceTo(task.destination) <= 2.5 && guard(task)) task.finish(true)
   }
+  const confirmation = new PlanConfirmation(options.confirmationNow)
   let lastChatIndex = -1
   let commandSequence = 0
   let goalAbort = null
@@ -379,6 +381,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     if (!isCommandCandidate(packet?.plainMessage)) return
     const command = parseCommand(packet.plainMessage)
     const request = options.inference ? goalRequest(packet.plainMessage) : null
+    const id = options.inference ? confirmationId(packet.plainMessage) : null
     const index = packet.globalIndex
     const indexValid = Number.isSafeInteger(index) && index >= 0
     const checks = {
@@ -388,7 +391,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       indexPresent: index !== undefined && index !== null,
       indexValid,
       indexFresh: indexValid && index > lastChatIndex,
-      commandParsed: movementCommands.has(command?.kind) || request !== null
+      commandParsed: movementCommands.has(command?.kind) || request !== null || id !== null
     }
     const signatureVerified = packet.verified === true
     const signatureAccepted = signatureVerified || (policy === 'supervised-dry' && allowSupervisedClockSkew === true)
@@ -399,6 +402,15 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       return
     }
     lastChatIndex = index
+    // A mismatched or duplicate token must not supersede an in-flight goal.
+    if (id !== null) {
+      if (disconnected || disposed) return
+      if (!confirmation.confirm(id)) {
+        report('confirmation_rejected', {})
+        try { bot.chat('No matching pending plan.') } catch {}
+      }
+      return
+    }
     const kind = request ? 'ask' : command.kind
     const sequence = ++commandSequence
     cancelGoal()
@@ -413,12 +425,15 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       const current = () => sequence === commandSequence && !disconnected && !disposed && goalAbort === ac
       report('goal_admitted', {})
       try {
-        await runGoal({ request, provider: options.inference, signal: ac.signal, current,
+        await runGoal({ request, confirmation, provider: options.inference, signal: ac.signal, current,
           observe: () => {
             const counts = inventoryCounts(bot)
             return counts ? observeGameplay(bot, commanderEntity(), counts) : { reason: 'INVENTORY_UNAVAILABLE' }
           },
-          report, reply: text => { if (current() && !ac.signal.aborted) { try { bot.chat(text) } catch {} } },
+          report, reply: text => {
+            if (!current() || ac.signal.aborted) return false
+            try { bot.chat(text); return true } catch { return false }
+          },
           execute: async (text, action) => {
             if (!current() || ac.signal.aborted) return {state:'CANCELLED'}
             const result = await controller.handle({...envelope,text})

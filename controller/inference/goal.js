@@ -1,3 +1,4 @@
+import { describePlan } from './confirmation.js'
 import { parsePlan } from './ollama.js'
 import { reasonCode } from '../src/controller.js'
 
@@ -66,6 +67,7 @@ export function formatReply(kind, state) {
 
 // Veto only. Never replace one action with another or authorize a subset of a bad plan.
 export function planConflict(request, plan) {
+  if (plan.length === 1 && plan[0] === 'stop') return null
   const text = request.trim().toLowerCase().replaceAll('’', "'")
   if (/(?:^|\s)\/[a-z]|^(?:please\s+)?(?:mine|dig|break|destroy)\b/.test(text)) return 'refuse'
   // A single negative imperative cannot justify any substitute. For coordinated
@@ -76,8 +78,7 @@ export function planConflict(request, plan) {
   for (const match of text.matchAll(/\b(?:don't|do not|never)\s+([a-z]+)\b/g)) {
     const verb = match[1]
     const single = !coordinated && /^(?:please\s+)?$/.test(text.slice(0, match.index))
-    // A plain demand for immobility can mean halt, unlike a ban on one task.
-    if (verb === 'move' && single && plan[0] !== 'stop') return 'acknowledge'
+    if (verb === 'move' && single) return 'acknowledge'
     if (!Object.hasOwn(forbidden, verb)) continue
     if (single) return 'acknowledge'
     if (plan.includes(forbidden[verb])) return 'clarify'
@@ -91,7 +92,7 @@ const acknowledgements = {
   stop: 'Halt acknowledged. Physical stop unverified.'
 }
 
-export async function runGoal({request, provider, observe, execute, reply, report, signal, current}) {
+export async function runGoal({request, provider, confirmation, observe, execute, reply, report, signal, current}) {
   const allowed = () => !signal.aborted && current()
   const end = (reason, step) => report('goal_end', {reason, step})
   function snapshot(step) {
@@ -136,13 +137,29 @@ export async function runGoal({request, provider, observe, execute, reply, repor
   }
   const conflict = planConflict(request, proposal.plan)
   if (conflict) {
-    reply(formatReply(conflict))
+    reply('Declined plan: ' + describePlan(proposal.plan) + '. ' + formatReply(conflict))
     end('PLAN_CONFLICT', 1)
     return
   }
+  const stop = proposal.plan[0] === 'stop'
+  if (stop) {
+    // Log every inferred halt, including potential false positives, separately
+    // from direct commands. Neither a stale view nor a heuristic may veto STOP.
+    report('inferred_stop', {step:1})
+  } else {
+    report('plan_pending', {steps:proposal.plan.length})
+    const result = await confirmation?.offer(proposal.plan, signal, reply)
+    if (!allowed()) return
+    if (result !== 'CONFIRMED') {
+      if (result === 'PLAN_EXPIRED') reply('Plan expired. Please ask again.')
+      end(['PLAN_EXPIRED','CANCELLED'].includes(result) ? result : 'PREVIEW_FAILED', 1)
+      return
+    }
+    report('plan_confirmed', {steps:proposal.plan.length})
+  }
   for (const [index, action] of proposal.plan.entries()) {
     const step = index + 1
-    if (!allowed() || !snapshot(step) || !allowed()) return
+    if (!allowed() || (!stop && !snapshot(step)) || !allowed()) return
     report('inference_intent', {step, action})
     if (!allowed()) return
     let result

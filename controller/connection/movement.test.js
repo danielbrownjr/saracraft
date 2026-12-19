@@ -1,3 +1,4 @@
+import { register as registerLifecycleCases } from './lifecycle.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
@@ -11,7 +12,7 @@ const envelope = text => ({ source: 'authenticated_player_chat', senderUuid: uui
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
 const dry = () => ({ air: 300, inWater: false, nextStepInWater: false, entitiesObserved: true,
   creeperDistance: null, sampledAt: Date.now(), observedAt: Date.now() })
-function fixture({ readState = dry, report, limits = {}, preplan, policy, manualRoute = false, inference } = {}) {
+function fixture({ readState = dry, report, limits = {}, preplan, policy, manualRoute = false, inference, now } = {}) {
   const bot = new EventEmitter()
   bot._client = new EventEmitter(); bot._client.cipher = {}
   bot.entity = { id: 1, position: new Vec3(0.5, 1, 0.5), velocity: new Vec3(0, 0, 0), onGround: true, isInWater: false }
@@ -40,7 +41,7 @@ function fixture({ readState = dry, report, limits = {}, preplan, policy, manual
   const movements = { blocksToAvoid: new Set(), exclusionAreasStep: [] }
   const shutdown = new AbortController()
   const halt = enableMovement(bot, uuid, report ?? ((event, detail) => reports.push({ event, ...detail })), {
-    policy, inference, telemetry: { readState, dispose() {} }, movements, signal: shutdown.signal,
+    policy, inference, confirmationNow:now, telemetry: { readState, dispose() {} }, movements, signal: shutdown.signal,
     controllerOptions: { limits: { haltMs: 20, stopWaitMs: 20, ...limits } }, readTimeoutMs: 10, haltTimeoutMs: 10
   })
   return { bot, acts, reports, halt, controller: halt.controller, shutdown,
@@ -533,6 +534,12 @@ test('authenticated gameplay status, look and pickup require observed effects', 
   } finally {await f.close()}
 })
 
+function confirmPreview(f, index) {
+  const preview = f.acts.findLast(([k,v])=>k==='chat' && v.includes('!sara confirm '))
+  assert.ok(preview)
+  f.packet(preview[1].match(/!sara confirm [a-f0-9]+/)[0], index)
+}
+
 test('authenticated ask uses fresh observations, direct STOP discards late inference', async () => {
   let resolveLate, calls=0
   const prompts=[]
@@ -554,10 +561,12 @@ test('authenticated ask uses fresh observations, direct STOP discards late infer
     f.packet('!sara ask face me',1);await flush()
     assert.equal(calls,1)
     assert.match(prompts[0],/Sara sensors: inventory available, local view/)
+    assert.equal(f.controller.activeTaskId,null)
+    confirmPreview(f,2);await flush()
     assert.ok(f.acts.some(a=>a[0]==='chat'&&a[1]==='Looking at you.'))
-    f.packet('!sara ask walk to me',2);await flush()
+    f.packet('!sara ask walk to me',3);await flush()
     assert.equal(calls,2)
-    f.packet('!sara stop',3);await flush()
+    f.packet('!sara stop',4);await flush()
     resolveLate({plan:['come']});await flush()
     assert.equal(f.bot.pathfinder.goal,null)
     assert.equal(f.controller.activeTaskId,null)
@@ -570,7 +579,8 @@ test('model STOP acknowledges and records outcome without another proposal', asy
   const f=fixture({inference:{plan:async()=>{calls++;return {plan:['stop']}}}})
   try {
     f.bot.entities={1:f.bot.entity}; f.bot.health=20; f.bot.inventory={items:()=>[]}
-    f.packet('!sara ask stop moving',1); await flush()
+    f.packet('!sara ask Break off the pursuit and stay still.',1); await flush()
+    assert.ok(f.reports.some(r=>r.event==='inferred_stop'))
     assert.equal(calls,1)
     assert.ok(f.acts.some(([k,v])=>k==='chat'&&v.startsWith('Halt acknowledged')))
     assert.ok(f.reports.some(r=>r.event==='goal_action'&&r.action==='stop'&&r.state==='COMPLETED'))
@@ -650,6 +660,7 @@ test('goal telemetry preserves adapter reason and prevents subsequent movement',
   try {
     f.packet('!sara ask test')
     await flush()
+    confirmPreview(f,1);await flush()
     for(const event of ['goal_action','goal_end']){
       assert.equal(f.reports.find(r=>r.event===event)?.reason,'NO_DROPPED_ITEM')
     }
@@ -689,5 +700,38 @@ test('authenticated status reply uses bot stock and a conflicting proposal canno
     assert.ok(f.reports.some(r=>r.event==='goal_end'&&r.reason==='PLAN_CONFLICT'))
     assert.ok(!f.bot.pathfinder.goal)
     assert.ok(!f.reports.some(r=>r.event==='goal_action'))
+  } finally { await f.close() }
+})
+
+registerLifecycleCases(fixture)
+
+test('a replacement timeout revokes the previous offer and cannot create new authority',async()=>{
+  let calls=0
+  const f=gameplayFixture({inference:{plan:async()=>{
+    if(++calls===1) return {plan:['come']}
+    throw Error('CANCELLED_OR_TIMEOUT')
+  }}})
+  try {
+    f.packet('!sara ask walk to me',1);await flush()
+    f.packet('!sara ask face me',2);await flush()
+    confirmPreview(f,3);await flush()
+    assert.equal(calls,2)
+    assert.equal(f.acts.filter(([k,v])=>k==='chat'&&v.includes('!sara confirm ')).length,1)
+    assert.ok(f.reports.some(r=>r.event==='goal_end'&&r.reason==='INFERENCE_REJECTED'))
+    assert.ok(f.reports.some(r=>r.event==='confirmation_rejected'))
+    assert.equal(f.controller.activeTaskId,null)
+    assert.ok(!f.reports.some(r=>r.event==='goal_action'))
+  } finally { await f.close() }
+})
+
+test('STOP in the same turn as a valid confirmation preempts the first step',async()=>{
+  const f=gameplayFixture({inference:{plan:async()=>({plan:['come']})}})
+  try {
+    f.packet('!sara ask walk to me',1);await flush()
+    confirmPreview(f,2)
+    f.packet('!sara stop',3);await flush()
+    assert.ok(!f.acts.some(([k,v])=>k==='goal'&&v))
+    assert.ok(!f.reports.some(r=>r.event==='inference_intent'))
+    assert.ok(f.reports.some(r=>r.event==='movement_command'&&r.kind==='stop'))
   } finally { await f.close() }
 })
