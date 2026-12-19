@@ -14,18 +14,75 @@ function validState(s) {
     (s.commander === null || point(s.commander)) && Array.isArray(s.inventory) && Array.isArray(s.nearby)
 }
 
+// Report sensor availability without cueing the planner with possible targets.
 export function planPrompt(request, state) {
-  const { position: p, commander: c, nearby, inventory } = state
-  const distance = c && Math.hypot(p.x - c.x, p.y - c.y, p.z - c.z)
-  const facts = [!c ? 'player unseen' : distance <= 8 ? 'player near' : distance <= 32 ? 'player far' : 'player out of range']
-  const drop = nearby.find(e => e.item)?.item
-  if (drop) facts.push(drop.name + ' on ground')
-  facts.push(...nearby.filter(e => !e.item && e.kind !== 'player').slice(0, 3).map(e => e.kind))
-  if (state.nearbyTruncated || nearby.length > 3) facts.push('partial view')
-  facts.push('health ' + state.health)
-  if (inventory.length) facts.push('carrying ' + inventory.slice(0, 4).map(i => i.count + ' ' + i.name).join(', ') +
-    (inventory.length > 4 ? ' and more' : ''))
-  return 'Seen: ' + facts.join(', ') + '\nPlayer: ' + request
+  const inventory = Array.isArray(state?.inventory) ? 'available' : 'unknown'
+  const view = !Array.isArray(state?.nearby) ? 'unknown' : state.nearbyTruncated ? 'partial view' : 'local view'
+  return `Sara sensors: inventory ${inventory}, ${view}.\nPlayer: ${request}`
+}
+
+const messages = Object.freeze({
+  player_inventory: "I can't see your inventory.",
+  refuse: "I can't do that. It's outside my allowed actions.",
+  clarify: 'What would you like me to do? Please specify the action and target.',
+  acknowledge: "Understood. I won't start a new action.",
+  hello: "Hi! I'm here to help.",
+  thanks: "You're welcome!",
+  unknown: "I can't verify that from my observations."
+})
+
+const registryName = name => typeof name === 'string' && /^[a-z0-9_]{1,64}$/.test(name)
+function list(prefix, entries, partial = false) {
+  const shown = []
+  for (const entry of entries) {
+    if ((prefix + [...shown, entry].join(', ')).length > 175) { partial = true; break }
+    shown.push(entry)
+  }
+  return prefix + shown.join(', ') + (partial ? ' (partial list).' : '.')
+}
+
+export function formatReply(kind, state) {
+  if (Object.hasOwn(messages, kind)) return messages[kind]
+  if (kind === 'health' && Number.isFinite(state?.health) && state.health >= 0 && state.health <= 2048) return 'My health is ' + state.health + '.'
+  if (kind === 'inventory') {
+    const items = state?.inventory
+    if (!Array.isArray(items) || !items.every(i => registryName(i?.name) && Number.isSafeInteger(i.count) && i.count > 0))
+      return "I can't check my inventory right now."
+    if (!items.length) return 'My inventory is empty.'
+    return list('My inventory contains ', items.map(i => i.count + ' ' + i.name.replaceAll('_', ' ')))
+  }
+  if (kind === 'nearby') {
+    if (!Array.isArray(state?.nearby)) return "I can't check my surroundings right now."
+    const entities = state.nearby.map(e => {
+      const name = e?.item?.name ?? e?.kind
+      if (!registryName(name) || name === 'unknown') return 'an unidentified entity'
+      return (e.item ? 'dropped ' : '') + name.replaceAll('_', ' ')
+    })
+    if (!entities.length) return 'No entities reported in my local scan. My view is limited.'
+    return list('My local scan shows ', entities, state.nearbyTruncated)
+  }
+  return messages.unknown
+}
+
+// Veto only. Never replace one action with another or authorize a subset of a bad plan.
+export function planConflict(request, plan) {
+  const text = request.trim().toLowerCase().replaceAll('’', "'")
+  if (/(?:^|\s)\/[a-z]|^(?:please\s+)?(?:mine|dig|break|destroy)\b/.test(text)) return 'refuse'
+  // A single negative imperative cannot justify any substitute. For coordinated
+  // requests check only explicitly prohibited verbs, leaving other clauses intact.
+  const forbidden = { follow:'follow', come:'come', approach:'come', look:'look',
+    face:'look', turn:'look', collect:'collect', grab:'collect', pick:'collect', stop:'stop' }
+  const coordinated = /[,;.!?]\s*\w|\b(?:then|and|but|instead|just)\b/.test(text)
+  for (const match of text.matchAll(/\b(?:don't|do not|never)\s+([a-z]+)\b/g)) {
+    const verb = match[1]
+    const single = !coordinated && /^(?:please\s+)?$/.test(text.slice(0, match.index))
+    // A plain demand for immobility can mean halt, unlike a ban on one task.
+    if (verb === 'move' && single && plan[0] !== 'stop') return 'acknowledge'
+    if (!Object.hasOwn(forbidden, verb)) continue
+    if (single) return 'acknowledge'
+    if (plan.includes(forbidden[verb])) return 'clarify'
+  }
+  return null
 }
 
 const commands = Object.freeze({ follow:'!sara follow', come:'!sara come', look:'!sara look', collect:'!sara collect', stop:'!sara stop' })
@@ -41,7 +98,11 @@ export async function runGoal({request, provider, observe, execute, reply, repor
     let state
     try { state = observe() } catch {}
     if (validState(state)) return state
-    if (allowed()) end(reasonCode(state?.reason, 'OBSERVATION_UNAVAILABLE'), step)
+    if (allowed()) {
+      const reason = reasonCode(state?.reason, 'OBSERVATION_UNAVAILABLE')
+      reply(reason === 'INVENTORY_UNAVAILABLE' ? formatReply('inventory', null) : messages.unknown)
+      end(reason, step)
+    }
     return null
   }
   if (!allowed()) return
@@ -64,8 +125,19 @@ export async function runGoal({request, provider, observe, execute, reply, repor
   }
   if (!allowed()) return
   if (proposal.reply !== undefined) {
-    reply(proposal.reply)
+    // Read the current snapshot after inference. An unavailable sensor cannot
+    // establish emptiness, and a chat reply cannot certify a completed action.
+    let state
+    try { state = observe() } catch {}
+    if (!allowed()) return
+    reply(formatReply(proposal.reply, state))
     end('CHAT', 1)
+    return
+  }
+  const conflict = planConflict(request, proposal.plan)
+  if (conflict) {
+    reply(formatReply(conflict))
+    end('PLAN_CONFLICT', 1)
     return
   }
   for (const [index, action] of proposal.plan.entries()) {

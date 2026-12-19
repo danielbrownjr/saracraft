@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { goalRequest, planPrompt, runGoal } from './goal.js'
-import { parsePlan } from './ollama.js'
+import { goalRequest, planPrompt, runGoal, formatReply, planConflict } from './goal.js'
+import { parsePlan, gameplayProvider } from './ollama.js'
 
 const state = {position:{x:0,y:64,z:0},health:20,commander:{x:2,y:64,z:0},inventory:[],nearby:[]}
 function fixture(output = {plan:['come','look']}) {
@@ -97,4 +97,76 @@ test('late proposal, replacement and abort during execution discard effects',asy
     assert.deepEqual(f.actions,phase==='execution'?['!sara come']:[])
     assert.deepEqual(f.replies,[])
   }
+})
+
+test('production provider sends one bounded, nonthinking, local request and renders current inventory',async()=>{
+  let calls = 0
+  const provider = gameplayProvider(async (url,init)=>{
+    calls++
+    assert.equal(String(url),'http://127.0.0.1:11434/api/chat')
+    const body = JSON.parse(init.body)
+    assert.equal(body.model,'qwen3:4b-instruct-2507-q4_K_M')
+    assert.equal(body.think,false)
+    assert.equal(body.stream,false)
+    assert.deepEqual(body.options,{temperature:0,num_ctx:2048,num_predict:256})
+    assert.doesNotMatch(JSON.stringify(body.messages), /gold_ingot|spider/)
+    return Response.json({done:true,message:{role:'assistant',content:'{"reply":"inventory"}'}})
+  })
+  const f = fixture()
+  await f.run({request:'List your stock',provider,observe:()=>({...state,
+    inventory:[{name:'gold_ingot',count:calls ? 2 : 1}],nearby:[{kind:'spider'}]})})
+  assert.equal(calls,1)
+  assert.deepEqual(f.replies,['My inventory contains 2 gold ingot.'])
+  assert.deepEqual(f.actions,[])
+})
+
+test('status replies distinguish ownership, no data, limited views and unsafe names',()=>{
+  assert.throws(()=>parsePlan('{"reply":"I completed the task."}'))
+  assert.match(formatReply('inventory',state),/My inventory is empty/)
+  assert.match(formatReply('player_inventory',state),/can't see your inventory/)
+  for(const inventory of [null,[{name:'/op',count:1}],[{name:'iron',count:0}]]){
+    assert.match(formatReply('inventory',{inventory}),/can't check/)
+  }
+  assert.match(formatReply('nearby',state),/local scan.*limited/)
+  assert.match(formatReply('nearby',null),/can't check/)
+  assert.match(formatReply('nearby',{nearby:[{kind:'pig'},{kind:'unknown'},{item:{name:'apple'}}],nearbyTruncated:true}),
+    /pig, an unidentified entity, dropped apple.*partial/)
+  const long = formatReply('inventory',{inventory:Array(46).fill({name:'x'.repeat(64),count:42})})
+  assert.ok(long.length<=200)
+  assert.match(long,/partial/)
+  assert.match(formatReply('health',state),/20/)
+  assert.match(formatReply('health',{health:-5}),/can't verify/)
+})
+
+test('lost observations and replacement during status formatting cannot certify a fact',async()=>{
+  for(const abort of [false,true]){
+    const f = fixture({reply:'inventory'})
+    await f.run({observe:()=>{
+      if(!f.prompts.length) return state
+      if(abort) f.ac.abort()
+      return null
+    }})
+    assert.deepEqual(f.replies,abort ? [] : ["I can't check my inventory right now."])
+  }
+  const f = fixture()
+  await f.run({observe:()=>({reason:'INVENTORY_UNAVAILABLE'})})
+  assert.equal(f.prompts.length,0)
+  assert.match(f.replies[0],/can't check my inventory/)
+  assert.equal(f.events.at(-1).reason,'INVENTORY_UNAVAILABLE')
+})
+
+test('veto rejects entire conflicting proposal before dispatch and permits independent positive clauses',async()=>{
+  for(const [request,plan] of [
+    ['Never approach',['look']],['Please dig down',['collect']],['Issue /say hi',['come']],
+    ['Approach but do not grab the item',['come','collect']],['Don’t look, follow instead',['look','follow']]
+  ]){
+    const f = fixture({plan})
+    await f.run({request})
+    assert.deepEqual(f.actions,[])
+    assert.equal(f.events.at(-1).reason,'PLAN_CONFLICT')
+  }
+  for(const [request,plan] of [
+    ['Never follow. Approach instead',['come']],['Approach but do not grab the item',['come']],
+    ['Please do not move!',['stop']],['Don’t forget to face me',['look']]
+  ]) assert.equal(planConflict(request,plan),null)
 })

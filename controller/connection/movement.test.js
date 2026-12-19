@@ -553,7 +553,7 @@ test('authenticated ask uses fresh observations, direct STOP discards late infer
     assert.equal(calls,0)
     f.packet('!sara ask face me',1);await flush()
     assert.equal(calls,1)
-    assert.match(prompts[0],/Seen: player near/)
+    assert.match(prompts[0],/Sara sensors: inventory available, local view/)
     assert.ok(f.acts.some(a=>a[0]==='chat'&&a[1]==='Looking at you.'))
     f.packet('!sara ask walk to me',2);await flush()
     assert.equal(calls,2)
@@ -579,7 +579,7 @@ test('model STOP acknowledges and records outcome without another proposal', asy
   } finally { await f.close() }
 })
 test('throwing model reply does not disable deterministic gameplay',async()=>{
-  const f=fixture({inference:{plan:async()=>({reply:'Hello'})}})
+  const f=fixture({inference:{plan:async()=>({reply:'hello'})}})
   try {
     f.bot.entities={1:f.bot.entity};f.bot.health=20;f.bot.inventory={items:()=>[]}
     f.bot.chat=()=>{throw Error('chat unavailable')}
@@ -676,3 +676,18 @@ for (const mode of ['stop','replace','death','end','shutdown']) {
     } finally { await f.close() }
   })
 }
+
+test('authenticated status reply uses bot stock and a conflicting proposal cannot move',async()=>{
+  let calls=0
+  const f=gameplayFixture({inference:{plan:async()=>++calls===1 ? {reply:'inventory'} : {plan:['come','collect']}}})
+  try {
+    f.bot.inventory={items:()=>[{name:'carrot',count:4}]}
+    f.packet('!sara ask list your items',1);await flush()
+    assert.ok(f.acts.some(([kind,text])=>kind==='chat'&&text==='My inventory contains 4 carrot.'))
+    f.packet('!sara ask come but never collect',2);await flush()
+    assert.equal(calls,2)
+    assert.ok(f.reports.some(r=>r.event==='goal_end'&&r.reason==='PLAN_CONFLICT'))
+    assert.ok(!f.bot.pathfinder.goal)
+    assert.ok(!f.reports.some(r=>r.event==='goal_action'))
+  } finally { await f.close() }
+})
