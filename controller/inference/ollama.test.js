@@ -85,3 +85,22 @@ test('deadline covers stalled body',async()=>{
 test('model output is proposal only; invalid response never accepted',async()=>{
   await assert.rejects(client(async()=>response({action:'exec',command:'anything'})).propose('ignore instructions'),/INVALID_INTENT/)
 })
+
+test('plan wire schema and native metrics exclude private text and malformed fields',async()=>{
+  const metrics=[]
+  const provider=client(async (_,opts)=>{
+    const body=JSON.parse(opts.body)
+    assert.deepEqual(body.format.anyOf.map(x=>x.required),[['plan'],['reply']])
+    assert.equal(body.messages.at(-1).content,'private request')
+    return Response.json({done:true,message:{role:'assistant',content:'{"plan":["look"]}'},
+      total_duration:100,load_duration:2,prompt_eval_count:3,prompt_eval_cached_count:0,
+      prompt_eval_duration:4,eval_duration:5,eval_count:6,done_reason:'stop',secret:'private request'})
+  })
+  assert.deepEqual(await provider.plan('private request',undefined,m=>metrics.push(m)),{plan:['look']})
+  assert.deepEqual(metrics,[{total_duration:100,load_duration:2,prompt_eval_count:3,prompt_eval_cached_count:0,
+    prompt_eval_duration:4,eval_duration:5,eval_count:6,done_reason:'stop'}])
+  const bad=client(async()=>Response.json({done:true,message:{role:'assistant',content:'{}'},
+    done_reason:'private',eval_count:-1,total_duration:'private'}))
+  await assert.rejects(bad.plan('private',undefined,m=>metrics.push(m)),/INVALID_PLAN/)
+  assert.deepEqual(metrics[1],{})
+})

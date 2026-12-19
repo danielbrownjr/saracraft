@@ -149,3 +149,11 @@ profile. Check actual motion and cessation in-game; a STOP acknowledgement
 reports that the goal and controls were cleared. Keep `saracraftctl estop`
 available separately. After the session ends, restore inhibit, verify the
 process and group are gone, and remove the temporary mode drop-in.
+
+### Confirming a supervised goal
+
+Only the authenticated commander can submit `!sara ask <request>`. Read the whole proposed sequence. If it matches your intent, send the exact `!sara confirm <id>` shown in chat within 60 seconds. Otherwise send `!sara cancel`. This also uses the existing halt path. A new request or deterministic command invalidates the old preview. The code never treats ordinary conversation as approval.
+
+The ID is visible in chat and is single-use. It selects a proposal for this connection and grants no identity or permissions. Sara can collect only the nearest eligible drop at execution time. Do not confirm if selecting a specific item matters. A valid standalone inferred STOP halts without confirmation and can interrupt another task even if the model misunderstood. For an immediate halt use `!sara stop` directly. Halt acknowledgement cannot verify physical cessation.
+
+The independent cases in `lifecycle.mjs` register against the offline mock in `movement.test.js`. The fixture supplies authenticated packet injection, action and event records, a controllable expiry clock, a mock provider and shutdown. Run `node --test movement.test.js` without a server.

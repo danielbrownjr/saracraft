@@ -4,7 +4,8 @@ import { SaraController } from '../src/controller.js'
 import { assessNavigation, NavigationSafetyMonitor } from '../navigation/safety.js'
 import pathfinder from 'mineflayer-pathfinder'
 import { createTelemetry, isWater } from './telemetry.js'
-import { inventoryCounts, droppedItem, nearestDrop, observeGameplay, statusText, facing } from './gameplay.js'
+import { commanderFailure, inventoryCounts, droppedItem, nearestDrop, observeGameplay, statusText, facing } from './gameplay.js'
+import { confirmationId, PlanConfirmation } from '../inference/confirmation.js'
 import { goalRequest, runGoal } from '../inference/goal.js'
 import { isCommandCandidate, observeChatWire } from './chat-admission.js'
 
@@ -15,7 +16,7 @@ export { isWater }
 
 export function commandEnvelope(packet, commanderUuid) {
   if (packet?.authenticated !== true || normalizeUuid(packet.sender) !== normalizeUuid(commanderUuid) ||
-      !(movementCommands.has(parseCommand(packet.plainMessage)?.kind) || goalRequest(packet.plainMessage))) return null
+      !(movementCommands.has(parseCommand(packet.plainMessage)?.kind) || goalRequest(packet.plainMessage) || confirmationId(packet.plainMessage))) return null
   return normalizeTrustedChat({ senderUuid: commanderUuid, text: packet.plainMessage,
     isPlayerChat: true, serverAuthenticated: true, senderIdentityResolved: true })
 }
@@ -105,15 +106,25 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     task.finish(false, reason)
     void checked.then(verdict => reportTrip(task, verdict))
   }
+  function boundaryFailure(task) {
+    const target = commanderEntity()
+    if (target !== task.target) return 'TARGET_CHANGED'
+    const failure = commanderFailure(bot, target, task.radius)
+    if (failure) return failure
+    const travel = bot.entity.position.distanceTo(task.start)
+    if (!Number.isFinite(travel) || travel > task.radius) return 'MOVEMENT_BOUNDARY'
+    if (task.collect && !task.pickedUp) {
+      if (bot.entities?.[task.item.id] !== task.item || !task.item.position) return 'TARGET_CHANGED'
+      const range = task.start.distanceTo(task.item.position)
+      if (!Number.isFinite(range) || range > task.radius) return 'MOVEMENT_BOUNDARY'
+    }
+    return null
+  }
   function guard(task) {
     if (!task || task !== active || disposed || disconnected || task.signal.aborted || task.blocked || task.monitor.tripped) return false
-    const position = bot.entity?.position
-    const currentTarget = commanderEntity()
-    const fromStart = position?.distanceTo(task.start)
-    const fromTarget = position && currentTarget?.position ? position.distanceTo(currentTarget.position) : NaN
-    if (currentTarget !== task.target || !Number.isFinite(fromStart) || !Number.isFinite(fromTarget) ||
-        fromStart > task.radius || fromTarget > task.radius || (task.collect && !task.pickedUp && bot.entities?.[task.item.id] !== task.item)) {
-      task.blocked = 'MOVEMENT_BOUNDARY'; task.cancel?.(task.blocked); task.finish(false, task.blocked); return false
+    const failure = boundaryFailure(task)
+    if (failure) {
+      task.blocked = failure; task.cancel?.(failure); task.finish(false, failure); return false
     }
     let snapshot
     try { snapshot = read(task) } catch { snapshot = null }
@@ -169,13 +180,18 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   const commanderEntity = () => Object.values(bot.players ?? {}).find(p => normalizeUuid(p.uuid) === normalizeUuid(commanderUuid))?.entity
   function move(uuid, { signal, radiusMax = 32, cancel }, follow, collect = false) {
     const target = commanderEntity()
+    const failed = reason => Promise.resolve({verified: false, reason})
+    if (disconnected || disposed || signal.aborted) return failed('CANCELLED')
+    if (active) return failed('BUSY')
+    const failure = commanderFailure(bot, target, Math.min(radiusMax, 32))
+    if (failure) return failed(failure)
+    const position = bot.entity.position
     const item = collect ? nearestDrop(bot) : null
     const drop = collect ? droppedItem(item) : null
     const before = collect ? inventoryCounts(bot) : null
-    if (collect && (!item || !drop || !before)) return Promise.resolve({ verified: false })
-    const position = bot.entity?.position
-    if (disconnected || disposed || active || signal.aborted || !position || !target?.position ||
-        position.distanceTo(target.position) > Math.min(radiusMax, 32)) return Promise.resolve({ verified: false })
+    if (collect && !before) return failed('INVENTORY_UNAVAILABLE')
+    if (collect && item === undefined) return failed('OBSERVATION_UNAVAILABLE')
+    if (collect && !drop) return failed('NO_DROPPED_ITEM')
     const start = position.clone()
     const destination = (collect ? item : target).position.clone()
     const goal = follow ? new goals.GoalFollow(target, 2) : new goals.GoalNear(destination.x, destination.y, destination.z, collect ? 0 : 2)
@@ -269,19 +285,28 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   const controller = new SaraController({ commanderUuid, ...(options.controllerOptions ?? {}), adapter: {
     follow: (uuid, opts) => move(uuid, opts, true), comeHere: (uuid, opts) => move(uuid, opts, false),
     status: async (uuid, { signal }) => {
-      if (signal.aborted || disconnected || disposed) return { verified: false }
+      if (signal.aborted || disconnected || disposed) return { verified: false, reason: 'CANCELLED' }
       const state = observeGameplay(bot, commanderEntity())
-      if (!state) return { verified: false }
+      if (!state) return { verified: false, reason: 'OBSERVATION_UNAVAILABLE' }
       report('gameplay_observation', state)
       bot.chat(statusText(state))
       return { verified: true }
     },
     look: async (uuid, { signal }) => {
       const target = commanderEntity()
-      if (signal.aborted || disconnected || disposed || !target?.position ||
-          bot.entity.position.distanceTo(target.position) > 8) return { verified: false }
-      await bot.lookAt(target.position.offset(0, (target.height ?? 1.6) * 0.9, 0), true)
-      return { verified: !signal.aborted && !disconnected && !disposed && commanderEntity() === target && facing(bot, target) }
+      const check = () => {
+        if (signal.aborted || disconnected || disposed) return 'CANCELLED'
+        if (commanderEntity() !== target) return 'TARGET_CHANGED'
+        return commanderFailure(bot, target, 32)
+      }
+      const failure = check()
+      if (failure) return { verified: false, reason: failure }
+      try {
+        await bot.lookAt(target.position.offset(0, (target.height ?? 1.6) * 0.9, 0), true)
+      } catch { return { verified: false, reason: check() ?? 'ORIENTATION_UNVERIFIED' } }
+      const reason = check()
+      if (reason) return { verified: false, reason }
+      return facing(bot, target) ? { verified: true } : { verified: false, reason: 'ORIENTATION_UNVERIFIED' }
     },
     collect: (uuid, opts) => move(uuid, { ...opts, radiusMax: 8 }, false, true),
     gather: async () => ({ verified: false }), returnHome: async () => ({ verified: false }), halt: () => halt(false)
@@ -316,15 +341,16 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   function tick() {
     const task = active
     if (!task || task.finishing) return
-    const target = Object.values(bot.players ?? {}).find(p => normalizeUuid(p.uuid) === normalizeUuid(commanderUuid))?.entity
-    const p = bot.entity?.position
-    if (!p || target !== task.target || p.distanceTo(task.start) > task.radius || p.distanceTo(target.position) > task.radius) {
-      task.cancel?.('MOVEMENT_BOUNDARY'); task.finish(false, 'MOVEMENT_BOUNDARY'); return
+    const failure = boundaryFailure(task)
+    if (failure) {
+      task.cancel?.(failure); task.finish(false, failure); return
     }
+    const p = bot.entity.position
     if (waitingForRoute(task)) clearWaitingControls()
     if (task.collect && task.pickedUp) {
       const after = inventoryCounts(bot)
-      const delta = after ? (after.get(task.drop.name) ?? 0) - (task.before.get(task.drop.name) ?? 0) : 0
+      if (!after) { task.cancel?.('INVENTORY_UNAVAILABLE'); task.finish(false, 'INVENTORY_UNAVAILABLE'); return }
+      const delta = (after.get(task.drop.name) ?? 0) - (task.before.get(task.drop.name) ?? 0)
       if (delta > 0 && delta <= task.drop.count && guard(task)) {
         report('gameplay_pickup', { item: task.drop.name, delta })
         task.finish(true); return
@@ -338,15 +364,24 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     const task = active
     if (task && !task.partial && !task.follow && !task.collect && bot.entity?.position?.distanceTo(task.destination) <= 2.5 && guard(task)) task.finish(true)
   }
+  const confirmation = new PlanConfirmation(options.confirmationNow)
   let lastChatIndex = -1
   let commandSequence = 0
   let goalAbort = null
-  function cancelGoal() { goalAbort?.abort(); goalAbort = null }
+  function cancelGoal() {
+    const pending = goalAbort
+    goalAbort = null
+    if (pending) {
+      pending.abort()
+      report('goal_end', { reason: 'CANCELLED' })
+    }
+  }
   async function playerChat(packet) {
     const { allowSupervisedClockSkew, ...wire } = options.chatWire.take(packet)
     if (!isCommandCandidate(packet?.plainMessage)) return
     const command = parseCommand(packet.plainMessage)
     const request = options.inference ? goalRequest(packet.plainMessage) : null
+    const id = options.inference ? confirmationId(packet.plainMessage) : null
     const index = packet.globalIndex
     const indexValid = Number.isSafeInteger(index) && index >= 0
     const checks = {
@@ -356,7 +391,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       indexPresent: index !== undefined && index !== null,
       indexValid,
       indexFresh: indexValid && index > lastChatIndex,
-      commandParsed: movementCommands.has(command?.kind) || request !== null
+      commandParsed: movementCommands.has(command?.kind) || request !== null || id !== null
     }
     const signatureVerified = packet.verified === true
     const signatureAccepted = signatureVerified || (policy === 'supervised-dry' && allowSupervisedClockSkew === true)
@@ -367,6 +402,15 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       return
     }
     lastChatIndex = index
+    // A mismatched or duplicate token must not supersede an in-flight goal.
+    if (id !== null) {
+      if (disconnected || disposed) return
+      if (!confirmation.confirm(id)) {
+        report('confirmation_rejected', {})
+        try { bot.chat('No matching pending plan.') } catch {}
+      }
+      return
+    }
     const kind = request ? 'ask' : command.kind
     const sequence = ++commandSequence
     cancelGoal()
@@ -381,18 +425,21 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       const current = () => sequence === commandSequence && !disconnected && !disposed && goalAbort === ac
       report('goal_admitted', {})
       try {
-        await runGoal({ request, provider: options.inference, signal: ac.signal, current,
-          observe: () => observeGameplay(bot, commanderEntity()),
-          report, reply: text => { if (current() && !ac.signal.aborted) { try { bot.chat(text) } catch {} } },
+        await runGoal({ request, confirmation, provider: options.inference, signal: ac.signal, current,
+          observe: () => {
+            const counts = inventoryCounts(bot)
+            return counts ? observeGameplay(bot, commanderEntity(), counts) : { reason: 'INVENTORY_UNAVAILABLE' }
+          },
+          report, reply: text => {
+            if (!current() || ac.signal.aborted) return false
+            try { bot.chat(text); return true } catch { return false }
+          },
           execute: async (text, action) => {
             if (!current() || ac.signal.aborted) return {state:'CANCELLED'}
             const result = await controller.handle({...envelope,text})
             if (!current() || ac.signal.aborted) return {state:'CANCELLED'}
-            const kind = action === 'come' ? 'comeHere' : action
-            const reply = commandReply(kind,result)
-            if (reply) { try { bot.chat(reply) } catch {} }
-            if (!result.accepted) return {state:'REJECTED'}
-            if (action === 'stop') return {state:result.stopped ? 'COMPLETED' : 'FAILED'}
+            if (!result.accepted) return {state:'REJECTED', reason:result.reason}
+            if (action === 'stop') return result.stopped ? {state:'COMPLETED'} : {state:'FAILED', reason:'HALT_UNCONFIRMED'}
             return await result.completion
           }
         })

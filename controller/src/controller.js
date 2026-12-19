@@ -13,8 +13,16 @@ function bounded(promise, timeoutMs, fallback) {
   ]).finally(() => clearTimeout(timer));
 }
 
-function reasonText(reason) {
-  return String(reason?.message ?? reason ?? 'CANCELLED').slice(0, 100);
+const reasons = new Set([
+  'COMMANDER_UNSEEN', 'COMMANDER_OUT_OF_RANGE', 'OBSERVATION_UNAVAILABLE', 'TARGET_CHANGED',
+  'ORIENTATION_UNVERIFIED', 'NO_DROPPED_ITEM', 'INVENTORY_UNAVAILABLE', 'CANCELLED',
+  'TIME_LIMIT', 'STOP', 'DISCONNECTED', 'SHUTDOWN', 'HALT', 'HALT_FAILED', 'HALT_UNCONFIRMED',
+  'MOVEMENT_BOUNDARY', 'STATE_UNAVAILABLE', 'UNKNOWN_STATE', 'WATER_EXIT_REQUIRED',
+  'LOW_AIR', 'WATER_UNSAFE', 'CREEPER_NEARBY', 'BUSY', 'UNAUTHORIZED', 'UNKNOWN_COMMAND'
+]);
+
+export function reasonCode(reason, fallback = 'NOT_VERIFIED') {
+  return reasons.has(reason) ? reason : fallback;
 }
 
 export class SaraController {
@@ -73,7 +81,7 @@ export class SaraController {
   #cancel(task, reason) {
     if (task.terminal || task.cancelReason !== null) return;
     // Publish the first reason before abort callbacks can re-enter the controller.
-    task.cancelReason = reasonText(reason);
+    task.cancelReason = reasonCode(reason, 'CANCELLED');
     clearTimeout(task.timer);
     task.abort.abort(new Error(task.cancelReason));
     const halt = this.#halt();
@@ -118,11 +126,16 @@ export class SaraController {
     Promise.resolve(execution).then(result => {
       task.executionDone();
       if (task.cancelReason !== null || task.terminal) return;
-      this.#finish(task, result?.verified === true ? 'COMPLETED' : 'FAILED', result?.verified === true ? '' : 'NOT_VERIFIED');
+      if (['failed', 'timed_out'].includes(result?.haltState)) {
+        this.#blocked = true;
+        this.#finish(task, 'FAILED', 'HALT_FAILED', { haltState: result.haltState, movementStopped: false });
+        return;
+      }
+      this.#finish(task, result?.verified === true ? 'COMPLETED' : 'FAILED', result?.verified === true ? '' : reasonCode(result?.reason));
     }, error => {
       task.executionDone();
       if (task.cancelReason !== null || task.terminal) return;
-      this.#finish(task, 'FAILED', reasonText(error));
+      this.#finish(task, 'FAILED', reasonCode(error?.message));
     });
     return { accepted: true, taskId: task.id, completion: task.promise };
   }

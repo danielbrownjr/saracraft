@@ -4,7 +4,8 @@ const validPosition = p => p && ['x','y','z'].every(k => Number.isFinite(p[k]))
 const point = p => validPosition(p) ? { x: p.x, y: p.y, z: p.z } : null
 const name = v => typeof v === 'string' && /^[a-z0-9_]{1,64}$/.test(v) ? v : null
 export function inventoryCounts(bot) {
-  const items = bot.inventory?.items?.()
+  let items
+  try { items = bot.inventory?.items?.() } catch { return null }
   if (!Array.isArray(items) || items.length > 46) return null
   const counts = new Map()
   for (const item of items) {
@@ -22,6 +23,12 @@ export function droppedItem(entity) {
       ? { name: key, count: item.count } : null
   } catch { return null }
 }
+export function commanderFailure(bot, target, radius) {
+  if (!target) return 'COMMANDER_UNSEEN'
+  const p = bot.entity?.position, q = target.position
+  if (target.isValid === false || !validPosition(p) || !validPosition(q)) return 'OBSERVATION_UNAVAILABLE'
+  return Math.hypot(p.x-q.x, p.y-q.y, p.z-q.z) > radius ? 'COMMANDER_OUT_OF_RANGE' : null
+}
 function nearby(bot) {
   const p = bot.entity?.position
   if (!validPosition(p) || !bot.entities || bot.entities[bot.entity.id] !== bot.entity) return null
@@ -30,13 +37,13 @@ function nearby(bot) {
     .sort((a,b) => p.distanceTo(a.position) - p.distanceTo(b.position) || a.id - b.id)
 }
 export function nearestDrop(bot) {
-  return nearby(bot)?.find(e => droppedItem(e)) ?? null
+  const entities = nearby(bot)
+  return entities ? entities.find(e => droppedItem(e)) ?? null : undefined
 }
-export function observeGameplay(bot, commander) {
-  const counts = inventoryCounts(bot)
+export function observeGameplay(bot, commander, counts = inventoryCounts(bot)) {
   const entities = nearby(bot)
   const position = point(bot.entity?.position)
-  if (!counts || !entities || !position || !Number.isFinite(bot.health) || bot.health < 0 || bot.health > 2048) return null
+  if ((commander && !validPosition(commander.position)) || !counts || !entities || !position || !Number.isFinite(bot.health) || bot.health < 0 || bot.health > 2048) return null
   return { position, health: bot.health, inventory: [...counts].sort(([a],[b]) => a.localeCompare(b)).map(([name,count]) => ({name,count})),
     commander: point(commander?.position),
     nearby: entities.slice(0,16).map(e => ({ kind: name(e.name) ?? 'unknown', position: point(e.position), item: droppedItem(e) })),

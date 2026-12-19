@@ -61,7 +61,7 @@ async function main({ walk, observe, commanderUuid, policy = 'strict' }) {
   if (abort.signal.aborted) return false
   report('identity_verified', observe ? {} : identity)
   connecting = true
-  const inference = walk && policy === 'supervised-dry' ? new (await import('../inference/ollama.js')).LocalOllama({model:'qwen2.5:1.5b'}) : null
+  const inference = walk && policy === 'supervised-dry' ? (await import('../inference/ollama.js')).gameplayProvider() : null
   const installMovement = walk ? (await import('./movement.js')).enableMovement : null
   const installObserver = observe ? (await import('./observe.js')).enableObservation : null
   let attachment
