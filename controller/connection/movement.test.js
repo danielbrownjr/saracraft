@@ -536,10 +536,9 @@ test('authenticated gameplay status, look and pickup require observed effects', 
 test('authenticated ask uses fresh observations, direct STOP discards late inference', async () => {
   let resolveLate, calls=0
   const prompts=[]
-  const f=fixture({inference:{propose:async prompt=>{
-    prompts.push(JSON.parse(prompt)); calls++
-    if(calls===1)return {action:'look'}
-    if(calls===2)return {action:'chat',text:'Done looking.'}
+  const f=fixture({inference:{plan:async prompt=>{
+    prompts.push(prompt); calls++
+    if(calls===1)return {plan:['look']}
     return new Promise(resolve=>{resolveLate=resolve})
   }}})
   try {
@@ -553,13 +552,13 @@ test('authenticated ask uses fresh observations, direct STOP discards late infer
     f.packet('!sara ask face me',1,{verified:false});await flush()
     assert.equal(calls,0)
     f.packet('!sara ask face me',1);await flush()
-    assert.equal(calls,2)
-    assert.deepEqual(prompts[1].history,[{action:'look',result:'COMPLETED'}])
-    assert.ok(f.acts.some(a=>a[0]==='chat'&&a[1]==='Done looking.'))
+    assert.equal(calls,1)
+    assert.match(prompts[0],/Seen: player near/)
+    assert.ok(f.acts.some(a=>a[0]==='chat'&&a[1]==='Looking at you.'))
     f.packet('!sara ask walk to me',2);await flush()
-    assert.equal(calls,3)
+    assert.equal(calls,2)
     f.packet('!sara stop',3);await flush()
-    resolveLate({action:'come'});await flush()
+    resolveLate({plan:['come']});await flush()
     assert.equal(f.bot.pathfinder.goal,null)
     assert.equal(f.controller.activeTaskId,null)
     assert.equal(f.acts.some(([k,v])=>k==='goal'&&v!==null),false)
@@ -568,7 +567,7 @@ test('authenticated ask uses fresh observations, direct STOP discards late infer
 
 test('model STOP acknowledges and records outcome without another proposal', async () => {
   let calls=0
-  const f=fixture({inference:{propose:async()=>{calls++;return {action:'stop'}}}})
+  const f=fixture({inference:{plan:async()=>{calls++;return {plan:['stop']}}}})
   try {
     f.bot.entities={1:f.bot.entity}; f.bot.health=20; f.bot.inventory={items:()=>[]}
     f.packet('!sara ask stop moving',1); await flush()
@@ -580,7 +579,7 @@ test('model STOP acknowledges and records outcome without another proposal', asy
   } finally { await f.close() }
 })
 test('throwing model reply does not disable deterministic gameplay',async()=>{
-  const f=fixture({inference:{propose:async()=>({action:'chat',text:'Hello'})}})
+  const f=fixture({inference:{plan:async()=>({reply:'Hello'})}})
   try {
     f.bot.entities={1:f.bot.entity};f.bot.health=20;f.bot.inventory={items:()=>[]}
     f.bot.chat=()=>{throw Error('chat unavailable')}
@@ -589,3 +588,91 @@ test('throwing model reply does not disable deterministic gameplay',async()=>{
     assert.ok(f.bot.pathfinder.goal)
   } finally {await f.close()}
 })
+
+function gameplayFixture(options) {
+  const f = fixture(options)
+  f.bot.entities = {1:f.bot.entity}
+  f.bot.health = 20
+  f.bot.inventory = {items:()=>[]}
+  return f
+}
+
+test('look admits exactly 32 blocks and rechecks commander, range and orientation after await', async()=>{
+  const f = gameplayFixture()
+  try {
+    const target = f.bot.players.commander.entity
+    const look = async () => (await f.controller.handle(envelope('!sara look'))).completion
+    target.position.x = 32.5
+    f.bot.lookAt = async () => { f.bot.entity.yaw = -Math.PI/2; f.bot.entity.pitch = 0 }
+    assert.equal((await look()).state,'COMPLETED')
+    target.position.x += 0.01
+    assert.equal((await look()).reason,'COMMANDER_OUT_OF_RANGE')
+    target.position.x = NaN
+    assert.equal((await look()).reason,'OBSERVATION_UNAVAILABLE')
+    target.position.x = 32.5
+    f.bot.lookAt = async () => { target.position.x++ }
+    assert.equal((await look()).reason,'COMMANDER_OUT_OF_RANGE')
+    target.position.x = 32.5
+    f.bot.lookAt = async () => { f.bot.entity.yaw = 0 }
+    assert.equal((await look()).reason,'ORIENTATION_UNVERIFIED')
+    f.bot.lookAt = async () => { delete f.bot.players.commander }
+    assert.equal((await look()).reason,'TARGET_CHANGED')
+    assert.equal((await look()).reason,'COMMANDER_UNSEEN')
+  } finally { await f.close() }
+})
+
+test('collect preserves all three eight-block bounds and explains missing evidence',async()=>{
+  const f = gameplayFixture({manualRoute:true})
+  try {
+    const collect = () => f.controller.handle(envelope('!sara collect'))
+    const drop = {id:3,position:new Vec3(8.51,1,0.5),getDroppedItem:()=>({name:'stone',count:1})}
+    f.bot.entities[3] = drop
+    assert.equal((await (await collect()).completion).reason,'NO_DROPPED_ITEM')
+    drop.position.x = 8.5
+    f.bot.players.commander.entity.position.x = 8.51
+    assert.equal((await (await collect()).completion).reason,'COMMANDER_OUT_OF_RANGE')
+    f.bot.players.commander.entity.position.x = 8.5
+    const inventory = f.bot.inventory
+    delete f.bot.inventory
+    assert.equal((await (await collect()).completion).reason,'INVENTORY_UNAVAILABLE')
+    f.bot.inventory = inventory
+    const task = await collect()
+    await flush()
+    assert.ok(f.bot.pathfinder.goal)
+    f.bot.entity.position.x = 8.51
+    f.bot.emit('physicsTick')
+    assert.equal((await task.completion).reason,'MOVEMENT_BOUNDARY')
+  } finally { await f.close() }
+})
+
+test('goal telemetry preserves adapter reason and prevents subsequent movement',async()=>{
+  const f = gameplayFixture({inference:{plan:async()=>({plan:['collect','come']})}})
+  try {
+    f.packet('!sara ask test')
+    await flush()
+    for(const event of ['goal_action','goal_end']){
+      assert.equal(f.reports.find(r=>r.event===event)?.reason,'NO_DROPPED_ITEM')
+    }
+    assert.equal(f.controller.events.at(-1).reason,'NO_DROPPED_ITEM')
+    assert.ok(!f.bot.pathfinder.goal)
+  } finally { await f.close() }
+})
+
+for (const mode of ['stop','replace','death','end','shutdown']) {
+  test('discard pending plan on '+mode,async()=>{
+    let resolve
+    const f = gameplayFixture({inference:{plan:()=>new Promise(r=>{resolve=r})}})
+    try {
+      f.packet('!sara ask test',1)
+      await flush()
+      if(mode==='shutdown') f.shutdown.abort()
+      else if(mode==='stop'||mode==='replace') f.packet(mode==='stop'?'!sara stop':'!sara status',2)
+      else f.bot.emit(mode)
+      resolve({plan:['come','look']})
+      await flush()
+      assert.equal(f.reports.filter(r=>r.event==='goal_end'&&r.reason==='CANCELLED').length,1)
+      assert.ok(!f.bot.pathfinder.goal)
+      assert.equal(f.reports.some(r=>r.event==='goal_action'),false)
+    } finally { await f.close() }
+  })
+}

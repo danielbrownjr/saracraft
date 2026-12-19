@@ -314,3 +314,17 @@ test('controller deadline overrides reject invalid or extended safety limits', (
     assert.throws(() => new SaraController({ commanderUuid: DAN, adapter: adapter(), limits }), /Invalid controller limit/);
   }
 });
+
+test('adapter failure details are allowlisted and a failed halt cannot advance a goal', async () => {
+  for (const [result, reason] of [
+    [{ verified: false, reason: 'TARGET_CHANGED' }, 'TARGET_CHANGED'],
+    [{ verified: false, reason: 'private chat' }, 'NOT_VERIFIED'],
+    [{ verified: true, haltState: 'failed' }, 'HALT_FAILED']
+  ]) {
+    const c = new SaraController({ commanderUuid: DAN, adapter: adapter({ comeHere: async () => result }) });
+    const final = await (await c.handle(msg('!sara come'))).completion;
+    assert.equal(final.state, 'FAILED');
+    assert.equal(final.reason, reason);
+    if (reason === 'HALT_FAILED') assert.equal((await c.handle(msg('!sara look'))).reason, 'HALT_UNCONFIRMED');
+  }
+});

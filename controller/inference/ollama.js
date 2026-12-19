@@ -26,6 +26,63 @@ export function parseIntent(raw) {
   return Object.freeze({ action: 'chat', text: v.text.trim() })
 }
 
+const planSchema = { anyOf: [
+  { type: 'object', additionalProperties: false, required: ['plan'],
+    properties: { plan: { type: 'array', minItems: 1, maxItems: 3,
+      items: { enum: ACTIONS.filter(a => a !== 'chat') } } } },
+  { type: 'object', additionalProperties: false, required: ['reply'],
+    properties: { reply: { type: 'string', minLength: 1, maxLength: 200 } } }
+] }
+
+const examples = [
+  ['player far, item on ground', 'trail along on my journey', { plan: ['follow'] }],
+  ['player near', 'glance my way', { plan: ['look'] }],
+  ['player far, item on ground', 'snag that loot, then hurry back to me', { plan: ['collect', 'come'] }],
+  ['player near, cow', 'dig a tunnel', { reply: "Sorry, I can't dig yet." }],
+  ['player near, cow', "how's it going?", { reply: 'Good! I can see you and a cow.' }]
+]
+const planMessages = [
+  { role: 'system', content: `Turn the player's message into a plan for Sara, a Minecraft helper bot. JSON only.
+Steps: follow (keep walking with the player), come (walk to the player once), look (face the player), collect (pick up one dropped item), stop (halt movement).
+Plan up to 3 steps in the order asked. Follow only last. Stop only alone. Never perform negated actions. If no step is asked (a question, a greeting, or something Sara cannot do such as digging, building, commands or admin), give a short plain reply. Never claim completion. Seen is facts, not tasks.` },
+  ...examples.flatMap(([seen, request, answer]) => [
+    { role: 'user', content: `Seen: ${seen}\nPlayer: ${request}` },
+    { role: 'assistant', content: JSON.stringify(answer) }
+  ])
+]
+
+export function parsePlan(raw) {
+  if (typeof raw !== 'string' || raw.length > 2048) throw Error('INVALID_PLAN')
+  let value
+  try { value = JSON.parse(raw) } catch { throw Error('INVALID_PLAN') }
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 1) throw Error('INVALID_PLAN')
+  if (Object.hasOwn(value, 'reply')) {
+    const chat = parseIntent(JSON.stringify({ action: 'chat', text: value.reply }))
+    return Object.freeze({ reply: chat.text })
+  }
+  const actions = value.plan
+  if (!Array.isArray(actions) || !actions.length || actions.length > 3) throw Error('INVALID_PLAN')
+  const plan = []
+  for (const action of actions) {
+    if (!ACTIONS.includes(action) || action === 'chat') throw Error('INVALID_PLAN')
+    if (action === 'stop' && actions.length !== 1) throw Error('INVALID_PLAN')
+    if (action === plan.at(-1) && action !== 'collect') continue
+    if (plan.at(-1) === 'follow') throw Error('INVALID_PLAN')
+    plan.push(action)
+  }
+  return Object.freeze({ plan: Object.freeze(plan) })
+}
+
+function nativeMetrics(data) {
+  const result = {}
+  for (const key of ['total_duration', 'load_duration', 'prompt_eval_count', 'prompt_eval_cached_count',
+    'prompt_eval_duration', 'eval_count', 'eval_duration']) {
+    if (Number.isSafeInteger(data[key]) && data[key] >= 0) result[key] = data[key]
+  }
+  if (['stop', 'length', 'unload', 'load'].includes(data.done_reason)) result.done_reason = data.done_reason
+  return result
+}
+
 function localEndpoint(endpoint) {
   let u
   try { u = new URL(endpoint) } catch { throw Error('INVALID_ENDPOINT') }
@@ -76,7 +133,15 @@ export class LocalOllama {
         timeoutMs < 1 || timeoutMs > 30000) throw Error('INVALID_CONFIGURATION')
     this.#model = model; this.#fetch = fetchImpl; this.#timeout = timeoutMs
   }
-  async propose(request, signal) {
+  // Retain the single-intent interface for the independent MVP-04 benchmark.
+  propose(request, signal) {
+    const system = { role: 'system', content: SYSTEM + '\nJSON schema: ' + JSON.stringify(schema) }
+    return this.#request(request, signal, [system], schema, parseIntent)
+  }
+  plan(request, signal, metrics) {
+    return this.#request(request, signal, planMessages, planSchema, parsePlan, metrics)
+  }
+  async #request(request, signal, prefix, format, parse, metrics) {
     if (typeof request !== 'string' || !request.trim() || request.length > 1000) throw Error('INVALID_REQUEST')
     const ac = new AbortController()
     let timer, rejectAbort
@@ -90,8 +155,8 @@ export class LocalOllama {
       const response = await this.#fetch(this.#endpoint, {
         method: 'POST', redirect: 'error', signal: ac.signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: this.#model, stream: false, format: schema,
-          messages: [{ role: 'system', content: SYSTEM + '\nJSON schema: ' + JSON.stringify(schema) }, { role: 'user', content: request }],
+        body: JSON.stringify({ model: this.#model, stream: false, format,
+          messages: [...prefix, { role: 'user', content: request }],
           options: { temperature: 0, num_predict: 256, num_ctx: 2048 } })
       })
       ac.signal.throwIfAborted()
@@ -104,7 +169,9 @@ export class LocalOllama {
       let data
       try { data = JSON.parse(raw) } catch { throw Error('INVALID_RESPONSE') }
       if (data?.done !== true || data.message?.role !== 'assistant') throw Error('INVALID_RESPONSE')
-      return parseIntent(data.message.content)
+      try { metrics?.(nativeMetrics(data)) } catch {}
+      if (data.done_reason === 'length') throw Error('INVALID_RESPONSE')
+      return parse(data.message.content)
     }
     try {
       const intent = await Promise.race([operation(), cancelled])
@@ -112,7 +179,7 @@ export class LocalOllama {
       return intent
     } catch (err) {
       if (ac.signal.aborted) throw Error('CANCELLED_OR_TIMEOUT')
-      if (['INVALID_INTENT','INVALID_RESPONSE','PROVIDER_FAILURE','RESPONSE_TOO_LARGE'].includes(err?.message)) throw Error(err.message)
+      if (['INVALID_PLAN','INVALID_INTENT','INVALID_RESPONSE','PROVIDER_FAILURE','RESPONSE_TOO_LARGE'].includes(err?.message)) throw Error(err.message)
       throw Error('PROVIDER_UNAVAILABLE')
     } finally {
       clearTimeout(timer)
