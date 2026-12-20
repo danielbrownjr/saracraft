@@ -1,61 +1,60 @@
-import { randomBytes } from 'node:crypto'
-
 const lifetimeMs = 60_000
 const steps = Object.freeze({
-  come: 'approach your position once',
-  look: 'face you once',
+  come: 'come over',
+  look: 'face you',
   follow: 'follow you continuously',
-  collect: 'pick up nearest eligible drop'
+  collect: 'pick up the nearest eligible drop'
 })
 
-export function confirmationId(text) {
-  if (typeof text !== 'string' || text.length > 160) return null
-  return /^!sara confirm ([a-f0-9]{12})$/i.exec(text.trim())?.[1] ?? null
-}
-
 export function describePlan(plan) {
-  return plan.map(action => steps[action]).join(' then ')
+  return plan.map(action => steps[action]).join(', then ')
 }
 
-// One instance per authenticated commander connection. The ID selects a plan.
-// Authentication and chat replay checks must pass before confirm is called.
+// One per connection. Each offer object is its own private generation.
+// submit returns a verifier bound to the signed request and this exact preview.
 export class PlanConfirmation {
   #pending = null
   #now
   constructor(now = () => performance.now()) { this.#now = now }
+  get pending() { return this.#pending !== null }
 
-  offer(plan, signal, send) {
-    if (signal.aborted || this.#pending) return Promise.resolve('CANCELLED')
-    const id = randomBytes(6).toString('hex')
-    const preview = describePlan(plan)
+  offer(plan, signal, submit) {
+    if (signal.aborted || this.pending) return Promise.resolve('CANCELLED')
     const limit = plan.includes('collect') ? "I can't target specific items. " : ''
-    const expires = this.#now() + lifetimeMs
+    const text = limit + "I'll " + describePlan(plan) + '. Proceed? !sara yes or !sara no'
     return new Promise(resolve => {
       const finish = result => {
-        if (this.#pending?.finish !== finish) return
+        if (this.#pending !== offer) return
         this.#pending = null
-        clearTimeout(timer)
+        clearTimeout(offer.timer)
         signal.removeEventListener('abort', abort)
         resolve(result)
       }
       const abort = () => finish('CANCELLED')
-      const timer = setTimeout(() => finish('PLAN_EXPIRED'), lifetimeMs)
-      timer.unref()
+      const offer = { finish }
+      this.#pending = offer
       signal.addEventListener('abort', abort, {once:true})
-      this.#pending = { id, expires, finish }
-      try {
-        if (send(limit + 'Plan: ' + preview + '. Approve within 60s? !sara confirm ' + id + ' or !sara cancel') === false)
-          finish('PREVIEW_FAILED')
-      } catch { finish('PREVIEW_FAILED') }
+      let accepts
+      try { accepts = submit(text) } catch {}
+      if (this.#pending !== offer) return
+      if (typeof accepts !== 'function') return finish('PREVIEW_FAILED')
+      offer.expires = this.#now() + lifetimeMs
+      offer.timer = setTimeout(() => finish('PLAN_EXPIRED'), lifetimeMs)
+      offer.timer.unref()
+      offer.accepts = accepts
     })
   }
 
-  confirm(id) {
-    const pending = this.#pending
-    if (!pending || pending.id !== id) return false
-    // A delayed timer cannot extend authority. Consume before resuming the goal.
-    const valid = this.#now() < pending.expires
-    pending.finish(valid ? 'CONFIRMED' : 'PLAN_EXPIRED')
-    return valid
+  respond(answer, proof) {
+    const offer = this.#pending
+    if (!offer?.accepts || (answer !== 'yes' && answer !== 'no')) return false
+    if (this.#now() >= offer.expires) {
+      offer.finish('PLAN_EXPIRED')
+      return false
+    }
+    if (!offer.accepts(proof)) return false
+    // Consume before the promise continuation can dispatch even the first step.
+    offer.finish(answer === 'yes' ? 'CONFIRMED' : 'CANCELLED')
+    return true
   }
 }

@@ -43,6 +43,7 @@ export function observeChatWire(client) {
   const cache = Array(cacheSize).fill(null)
   let synchronized = true
   let observed
+  let preview
 
   function unpack(packet) {
     if (!synchronized || !Array.isArray(packet.previousMessages) ||
@@ -74,6 +75,21 @@ export function observeChatWire(client) {
     const packedReferences = Array.isArray(packet.previousMessages) &&
       packet.previousMessages.some(entry => entry.id > 0)
     synchronized = unpack(packet)
+    // Bind the server echo to our own outgoing signed chat slot. A later
+    // reply must acknowledge this exact signature, not just repeat the text.
+    if (preview && packet.senderUuid === client.uuid && packet.index === preview.index) {
+      const expected = preview
+      preview = undefined
+      const self = client._players?.[client.uuid]
+      if (client._session === expected.session && self?.sessionUuid === expected.session.uuid &&
+          packet.plainMessage === expected.text && !packet.unsignedChatContent &&
+          Number.isSafeInteger(packet.globalIndex) && packet.globalIndex > expected.origin &&
+          typeof packet.timestamp?.valueOf() === 'bigint' &&
+          signatureProof(packet, self, packet.timestamp.valueOf(), synchronized)) {
+        expected.signature = Buffer.from(packet.signature)
+        expected.globalIndex = packet.globalIndex
+      }
+    }
     if (!isCommandCandidate(packet.plainMessage)) return
     // ProtoDef decodes i64 as a SignedBigInt wrapper with bigint valueOf().
     const decoded = packet.timestamp?.valueOf()
@@ -88,7 +104,8 @@ export function observeChatWire(client) {
     const before = BigInt(Date.now())
     const age = before - timestamp
     observed = {
-      sender: packet.senderUuid, index: packet.globalIndex, timestamp,
+      sender: packet.senderUuid, index: packet.globalIndex, text: packet.plainMessage, timestamp,
+      previous: synchronized ? packet.previousMessages.map(entry => entry.signature) : [],
       session, messageIndex: packet.index, signature: packet.signature,
       advancesSession: Boolean(session?.hasChainIntegrity === true &&
         (!session.lastSignature || packet.index > session.sessionIndex)),
@@ -113,25 +130,51 @@ export function observeChatWire(client) {
   // The decoded player_chat handler emits playerChat synchronously.
   client.prependListener('player_chat', receive)
   return {
+    submitPreview(origin, text, send) {
+      const session = client._session
+      if (!origin?.current() ||
+          !session?.uuid || !Number.isSafeInteger(session.index)) return null
+      const expected = { session, index: session.index, text, origin: origin.globalIndex }
+      // Pinned 1.21.11 signs synchronously. Never arm an unsigned, queued,
+      // split or failed submission. No private material leaves the adapter.
+      if (send(text) === false || session.index !== expected.index + 1) return null
+      preview = expected
+      return response => Boolean(expected.signature && response &&
+        client._session === session && response.session === origin.session &&
+        response.sender === origin.sender && response.messageIndex > origin.messageIndex &&
+        response.globalIndex > expected.globalIndex &&
+        response.previous.some(signature => expected.signature.equals(signature)))
+    },
     take(packet) {
       const current = observed
       observed = undefined
-      if (!current || current.sender !== packet?.sender || current.index !== packet?.globalIndex) return {}
+      if (!current || current.sender !== packet?.sender || current.index !== packet?.globalIndex ||
+          current.text !== packet.plainMessage) return {}
       const signedDeltaAfterMs = boundedDelta(current.timestamp, BigInt(Date.now()))
       const { signedDeltaBeforeMs, signatureValidWithoutTime, unsignedDecoration } = current.flags
       const session = client._players?.[current.sender]
       // The pinned handler verifies the chain before applying its timestamp window.
       // Require that handler to have accepted this exact signature into the same session.
+      const advanced = current.advancesSession && session === current.session &&
+        session?.hasChainIntegrity === true && session.sessionIndex === current.messageIndex &&
+        session.lastSignature?.equals(current.signature) === true
       const allowSupervisedClockSkew = packet.verified === false && signatureValidWithoutTime &&
         !unsignedDecoration && signedDeltaBeforeMs > 0 && signedDeltaBeforeMs <= supervisedFutureLimitMs &&
         signedDeltaAfterMs >= 0 && signedDeltaAfterMs <= signedDeltaBeforeMs &&
-        current.advancesSession && session === current.session && session.hasChainIntegrity === true &&
-        session.sessionIndex === current.messageIndex && session.lastSignature?.equals(current.signature) === true
-      return { ...current.flags, signedDeltaAfterMs, allowSupervisedClockSkew }
+        advanced
+      // Keep session and signatures out of the diagnostic projection.
+      const local = client._session
+      const order = signatureValidWithoutTime && advanced
+        ? { session, sender: current.sender, messageIndex: current.messageIndex,
+            globalIndex: current.index, previous: current.previous,
+            current: () => client._session === local && client._players?.[current.sender] === session &&
+              session.hasChainIntegrity === true } : null
+      return { ...current.flags, signedDeltaAfterMs, allowSupervisedClockSkew, order }
     },
     dispose() {
       client.removeListener('player_chat', receive)
       observed = undefined
+      preview = undefined
       cache.fill(null)
     }
   }

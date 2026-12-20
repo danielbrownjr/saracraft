@@ -1,12 +1,12 @@
 import { normalizeTrustedChat } from '../src/bridge.js'
-import { parseCommand } from '../src/commands.js'
+import { gameplayInput } from '../src/commands.js'
 import { SaraController } from '../src/controller.js'
 import { assessNavigation, NavigationSafetyMonitor } from '../navigation/safety.js'
 import pathfinder from 'mineflayer-pathfinder'
 import { createTelemetry, isWater } from './telemetry.js'
 import { commanderFailure, inventoryCounts, droppedItem, nearestDrop, observeGameplay, statusText, facing } from './gameplay.js'
-import { confirmationId, PlanConfirmation } from '../inference/confirmation.js'
-import { goalRequest, runGoal } from '../inference/goal.js'
+import { PlanConfirmation } from '../inference/confirmation.js'
+import { actionFailure, runGoal } from '../inference/goal.js'
 import { isCommandCandidate, observeChatWire } from './chat-admission.js'
 
 const { Movements, goals, pathfinder: plugin } = pathfinder
@@ -16,7 +16,7 @@ export { isWater }
 
 export function commandEnvelope(packet, commanderUuid) {
   if (packet?.authenticated !== true || normalizeUuid(packet.sender) !== normalizeUuid(commanderUuid) ||
-      !(movementCommands.has(parseCommand(packet.plainMessage)?.kind) || goalRequest(packet.plainMessage) || confirmationId(packet.plainMessage))) return null
+      !gameplayInput(packet.plainMessage)) return null
   return normalizeTrustedChat({ senderUuid: commanderUuid, text: packet.plainMessage,
     isPlayerChat: true, serverAuthenticated: true, senderIdentityResolved: true })
 }
@@ -24,9 +24,10 @@ export function commandEnvelope(packet, commanderUuid) {
 export function commandReply(kind, result) {
   // Promise settlement and cleared controls do not establish in-world cessation.
   if (kind === 'stop') return result.haltState === 'acknowledged' ? 'Halt acknowledged; movement cessation unverified.' : null
-  if (!result.accepted) return null
-  if (kind === 'follow') return 'Following!'
-  if (kind === 'comeHere') return 'Coming!'
+  if (!result.accepted) return 'I can’t start that right now.'
+  if (kind === 'collect') return 'Trying the nearest eligible drop.'
+  if (kind === 'follow') return 'Following you.'
+  if (kind === 'comeHere') return 'Coming over.'
   return null
 }
 
@@ -377,11 +378,12 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     }
   }
   async function playerChat(packet) {
-    const { allowSupervisedClockSkew, ...wire } = options.chatWire.take(packet)
+    const { allowSupervisedClockSkew, order, ...wire } = options.chatWire.take(packet)
     if (!isCommandCandidate(packet?.plainMessage)) return
-    const command = parseCommand(packet.plainMessage)
-    const request = options.inference ? goalRequest(packet.plainMessage) : null
-    const id = options.inference ? confirmationId(packet.plainMessage) : null
+    const command = gameplayInput(packet.plainMessage)
+    const kind = command?.kind
+    const request = command?.request
+    const response = kind === 'yes' || kind === 'no'
     const index = packet.globalIndex
     const indexValid = Number.isSafeInteger(index) && index >= 0
     const checks = {
@@ -391,29 +393,33 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       indexPresent: index !== undefined && index !== null,
       indexValid,
       indexFresh: indexValid && index > lastChatIndex,
-      commandParsed: movementCommands.has(command?.kind) || request !== null || id !== null
+      commandParsed: movementCommands.has(kind) || Boolean(options.inference && (request || response))
     }
     const signatureVerified = packet.verified === true
     const signatureAccepted = signatureVerified || (policy === 'supervised-dry' && allowSupervisedClockSkew === true)
+    const fresh = Boolean(order) || (!options.inference && !wire.wireObserved)
     const envelope = commandEnvelope({ sender: packet.sender, plainMessage: packet.plainMessage,
-      authenticated: signatureAccepted && Object.values(checks).every(Boolean) && wire.packedSignaturesResolved !== false }, commanderUuid)
+      authenticated: signatureAccepted && Object.values(checks).every(Boolean) && wire.packedSignaturesResolved !== false && fresh }, commanderUuid)
     if (!envelope) {
       report('movement_ignored', { signatureVerified, ...checks, ...wire })
       return
     }
     lastChatIndex = index
-    // A mismatched or duplicate token must not supersede an in-flight goal.
-    if (id !== null) {
-      if (disconnected || disposed) return
-      if (!confirmation.confirm(id)) {
+    if (disconnected || disposed) return
+    if (response) {
+      if (!confirmation.respond(kind, order)) {
         report('confirmation_rejected', {})
-        try { bot.chat('No matching pending plan.') } catch {}
+        try { bot.chat(confirmation.pending ? "I couldn't verify that reply. Use !sara cancel." : 'Nothing to confirm.') } catch {}
       }
       return
     }
-    const kind = request ? 'ask' : command.kind
     const sequence = ++commandSequence
+    const pending = confirmation.pending
     cancelGoal()
+    if (pending && request) {
+      try { bot.chat('Plan cancelled. Please send the new request again.') } catch {}
+      return
+    }
     if (kind !== 'stop' && controller.activeTaskId !== null) {
       const previous = await controller.stop()
       if (sequence !== commandSequence || !previous.stopped) return
@@ -422,10 +428,12 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     if (request) {
       const ac = new AbortController()
       goalAbort = ac
-      const current = () => sequence === commandSequence && !disconnected && !disposed && goalAbort === ac
+      const current = () => sequence === commandSequence && !disconnected && !disposed &&
+        goalAbort === ac && order.current()
       report('goal_admitted', {})
       try {
         await runGoal({ request, confirmation, provider: options.inference, signal: ac.signal, current,
+          preview: text => current() && options.chatWire.submitPreview(order, text, message => bot.chat(message)),
           observe: () => {
             const counts = inventoryCounts(bot)
             return counts ? observeGameplay(bot, commanderEntity(), counts) : { reason: 'INVENTORY_UNAVAILABLE' }
@@ -439,6 +447,9 @@ function installMovement(bot, commanderUuid, report, options = {}) {
             const result = await controller.handle({...envelope,text})
             if (!current() || ac.signal.aborted) return {state:'CANCELLED'}
             if (!result.accepted) return {state:'REJECTED', reason:result.reason}
+            if (action === 'follow') {
+              try { bot.chat('Following you.') } catch {}
+            }
             if (action === 'stop') return result.stopped ? {state:'COMPLETED'} : {state:'FAILED', reason:'HALT_UNCONFIRMED'}
             return await result.completion
           }
@@ -446,16 +457,20 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       } finally { if (goalAbort === ac) goalAbort = null }
       return
     }
+    if (order && kind !== 'stop' && !order.current()) return
     const result = await controller.handle(envelope)
     report('movement_command', { kind, accepted: result.accepted, stopped: result.stopped,
       reason: result.reason, haltState: result.haltState, movementStopped: false })
-    const reply = commandReply(kind, result)
+    const reply = pending && kind === 'stop' && result.stopped && packet.plainMessage.trim().toLowerCase() === '!sara cancel'
+      ? 'Plan cancelled.' : commandReply(kind, result)
     if (reply) { try { bot.chat(reply) } catch {} }
     if (result.completion) {
       const final = await result.completion
       report('movement_result', { kind, state: final.state, reason: final.reason, haltState: final.haltState, movementStopped: false })
-      if (['look','collect'].includes(kind) && sequence === commandSequence && !disconnected && !disposed) {
-        try { bot.chat(final.state === 'COMPLETED' ? (kind === 'look' ? 'Looking at you.' : 'Pickup verified.') : 'Action not verified.') } catch {}
+      if (sequence === commandSequence && !disconnected && !disposed) {
+        const done = { look: 'Looking at you.', collect: 'Pickup verified.', comeHere: 'Reached your location.' }
+        const message = final.state === 'COMPLETED' ? done[kind] : actionFailure(kind, final.reason)
+        if (message) { try { bot.chat(message) } catch {} }
       }
     }
   }

@@ -150,10 +150,33 @@ reports that the goal and controls were cleared. Keep `saracraftctl estop`
 available separately. After the session ends, restore inhibit, verify the
 process and group are gone, and remove the temporary mode drop-in.
 
-### Confirming a supervised goal
+### Gameplay chat
 
-Only the authenticated commander can submit `!sara ask <request>`. Read the whole proposed sequence. If it matches your intent, send the exact `!sara confirm <id>` shown in chat within 60 seconds. Otherwise send `!sara cancel`. This also uses the existing halt path. A new request or deterministic command invalidates the old preview. The code never treats ordinary conversation as approval.
+Only the authenticated commander can direct Sara. Use one chat message at a time. Exact commands start immediately, subject to the existing movement checks. They do not call the model or ask for confirmation.
 
-The ID is visible in chat and is single-use. It selects a proposal for this connection and grants no identity or permissions. Sara can collect only the nearest eligible drop at execution time. Do not confirm if selecting a specific item matters. A valid standalone inferred STOP halts without confirmation and can interrupt another task even if the model misunderstood. For an immediate halt use `!sara stop` directly. Halt acknowledgement cannot verify physical cessation.
+| Intent | Type in Minecraft | Other exact forms |
+|---|---|---|
+| Follow | `!sara follow me` | `!sara follow` |
+| Approach once | `!sara come here` | `!sara come`, `!sara come-here` |
+| Turn | `!sara look at me` | `!sara look` |
+| Pick up the nearest eligible drop | `!sara collect` | `!sara pick up that item` |
+| Check status | `!sara status` | |
+| Halt and cancel pending work | `!sara stop` | `!sara cancel` |
 
-The independent cases in `lifecycle.mjs` register against the offline mock in `movement.test.js`. The fixture supplies authenticated packet injection, action and event records, a controllable expiry clock, a mock provider and shutdown. Run `node --test movement.test.js` without a server.
+Collection cannot select a particular item. Clear other drops first. Stay on dry, unobstructed ground. Look requires the commander within 32 blocks. Collection keeps the existing 8-block commander, item and travel bounds. A halt acknowledgement alone cannot establish physical cessation.
+
+In supervised play, write other requests directly after `!sara`. The older `!sara ask <request>` still explicitly requests interpretation. A new request can interrupt follow.
+
+> Dan · !sara come here and look at me
+>
+> Sara · I'll come over, then face you. Proceed? !sara yes or !sara no
+>
+> Dan · !sara yes
+
+Read the full sequence. Within 60 seconds, send `!sara yes` once to approve every displayed step, or `!sara no` to decline. Send `!sara stop` immediately to halt work already under way. A standalone inferred STOP can also halt immediately, including on a mistaken interpretation.
+
+A second natural-language request while a preview is open cancels the old plan. Send the new request again when prompted. A direct command cancels the preview and takes its own normal path. If a reply cannot be verified, use `!sara cancel` before starting over. Ordinary chat and the former numeric or hexadecimal confirmation syntax cannot approve anything.
+
+A freshly typed yes applies to the current preview. Sara cannot tell if you were thinking of an earlier plan. See the [authorization details](../inference/README.md#preview-and-reply-ordering) and [attended procedure](../../docs/mvp-roadmap.md#next-attended-session).
+
+Run `node --test movement.test.js` offline. The R6 adaptation of the R5 lifecycle cases in `lifecycle.mjs` uses synthetic signed messages and the pinned chat handler. Live compatibility remains to be demonstrated.
