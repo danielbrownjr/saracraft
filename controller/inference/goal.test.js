@@ -1,4 +1,4 @@
-import { confirmationId, PlanConfirmation } from './confirmation.js'
+import { PlanConfirmation } from './confirmation.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { goalRequest, planPrompt, runGoal, formatReply, planConflict } from './goal.js'
@@ -178,25 +178,26 @@ test('saved immutable plan is the only executable sequence, even after provider 
   const confirmation = new PlanConfirmation()
   let show
   const shown = new Promise(resolve=>{show=resolve})
-  const run = f.run({request:'pick up the pearl, turn to me and follow',confirmation,reply:show})
+  const run = f.run({request:'pick up the pearl, turn to me and follow',confirmation,preview:text=>{show(text);return proof=>proof===true}})
   const preview = await shown
-  assert.match(preview,/can't target specific items.*nearest eligible drop then face you once then follow you continuously/)
+  assert.match(preview,/can't target specific items.*nearest eligible drop, then face you, then follow you continuously/)
   assert.ok(!preview.includes('pearl') && preview.length<=240)
-  const id = confirmationId(preview.match(/!sara confirm [a-f0-9]+/)[0])
+  assert.match(preview,/!sara yes or !sara no$/)
+  assert.doesNotMatch(preview,/confirm|[a-f0-9]{12}/)
   proposal.plan.splice(0,3,'come')
   assert.deepEqual(f.actions,[])
-  assert.equal(confirmation.confirm(id),true)
-  assert.equal(confirmation.confirm(id),false)
+  assert.equal(confirmation.respond('yes',true),true)
+  assert.equal(confirmation.respond('yes',true),false)
   await run
   assert.deepEqual(f.actions,['!sara collect','!sara look','!sara follow'])
   assert.equal(f.prompts.length,1)
-  assert.ok(!JSON.stringify(f.events).includes(id))
+  assert.ok(!JSON.stringify(f.events).includes('!sara'))
 })
 
 test('missing confirmation channel and failed preview cannot authorize anything',async()=>{
   for(const confirmation of [undefined,new PlanConfirmation()]){
     const f=fixture()
-    await f.run({confirmation,reply:()=>{throw Error('unavailable')}})
+    await f.run({confirmation,preview:()=>{throw Error('unavailable')}})
     assert.deepEqual(f.actions,[])
     assert.equal(f.events.at(-1).reason,'PREVIEW_FAILED')
   }
@@ -217,14 +218,25 @@ test('expiry and cancellation consume an open plan even when a timer callback is
   let now=1
   const c=new PlanConfirmation(()=>now)
   const ac=new AbortController()
-  let token
-  const send=text=>{token=text.match(/!sara confirm ([0-9a-f]+)/)[1]}
+  const send=()=>()=>true
   const expired=c.offer(['look'],ac.signal,send)
   now+=60000
-  assert.equal(c.confirm(token),false)
+  assert.equal(c.respond('yes',true),false)
   assert.equal(await expired,'PLAN_EXPIRED')
   const cancelled=c.offer(['come'],ac.signal,send)
   ac.abort()
-  assert.equal(c.confirm(token),false)
+  assert.equal(c.respond('yes',true),false)
   assert.equal(await cancelled,'CANCELLED')
+})
+
+test('a response re-entering submission cannot release the offer, even when submission succeeds',async()=>{
+  const c=new PlanConfirmation()
+  const ac=new AbortController()
+  const result=c.offer(['come'],ac.signal,()=>{
+    assert.equal(c.respond('yes',true),false)
+    return proof=>proof===true
+  })
+  assert.equal(await c.offer(['follow'],ac.signal,()=>()=>true),'CANCELLED')
+  assert.equal(c.respond('yes',true),true)
+  assert.equal(await result,'CONFIRMED')
 })

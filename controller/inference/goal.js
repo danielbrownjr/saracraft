@@ -1,12 +1,10 @@
 import { describePlan } from './confirmation.js'
 import { parsePlan } from './ollama.js'
 import { reasonCode } from '../src/controller.js'
+import { gameplayInput } from '../src/commands.js'
 
-// Explicit authenticated !sara ask requests only. No ambient chat or autonomous loop.
 export function goalRequest(text) {
-  if (typeof text !== 'string' || text.length > 160 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u.test(text)) return null
-  const match = /^!sara ask (.{1,150})$/i.exec(text.trim())
-  return match?.[1].trim() || null
+  return gameplayInput(text)?.request ?? null
 }
 
 const point = p => p && [p.x, p.y, p.z].every(Number.isFinite)
@@ -87,12 +85,26 @@ export function planConflict(request, plan) {
 }
 
 const commands = Object.freeze({ follow:'!sara follow', come:'!sara come', look:'!sara look', collect:'!sara collect', stop:'!sara stop' })
+export function actionFailure(action, reason) {
+  if (reason === 'NO_DROPPED_ITEM') return 'No eligible drop nearby.'
+  if (reason === 'COMMANDER_UNSEEN') return "I can't see you."
+  if (reason === 'COMMANDER_OUT_OF_RANGE') return "You're too far away."
+  if (reason === 'UNKNOWN_STATE' || reason === 'STATE_UNAVAILABLE') return "I couldn't verify a safe route."
+  if (reason === 'TIME_LIMIT') return 'Time limit reached.'
+  if (reason === 'ORIENTATION_UNVERIFIED') return "I couldn't verify which way I'm facing."
+  if (reason === 'TARGET_CHANGED') return 'The target changed.'
+  if (reason === 'INVENTORY_UNAVAILABLE') return "I can't check my inventory."
+  if (action === 'collect') return "I couldn't verify the pickup."
+  if (action === 'come' || action === 'comeHere') return "I couldn't verify arrival."
+  return 'Could not verify ' + action + '.'
+}
+
 const acknowledgements = {
   come: 'Reached your location.', look: 'Looking at you.', collect: 'Pickup verified.',
   stop: 'Halt acknowledged. Physical stop unverified.'
 }
 
-export async function runGoal({request, provider, confirmation, observe, execute, reply, report, signal, current}) {
+export async function runGoal({request, provider, confirmation, preview, observe, execute, reply, report, signal, current}) {
   const allowed = () => !signal.aborted && current()
   const end = (reason, step) => report('goal_end', {reason, step})
   function snapshot(step) {
@@ -148,10 +160,12 @@ export async function runGoal({request, provider, confirmation, observe, execute
     report('inferred_stop', {step:1})
   } else {
     report('plan_pending', {steps:proposal.plan.length})
-    const result = await confirmation?.offer(proposal.plan, signal, reply)
+    const result = await confirmation?.offer(proposal.plan, signal, preview)
     if (!allowed()) return
     if (result !== 'CONFIRMED') {
-      if (result === 'PLAN_EXPIRED') reply('Plan expired. Please ask again.')
+      if (result === 'CANCELLED') reply('Plan cancelled.')
+      else if (result === 'PREVIEW_FAILED') reply("I couldn't send the plan.")
+      else if (result === 'PLAN_EXPIRED') reply('Plan expired. Please ask again.')
       end(['PLAN_EXPIRED','CANCELLED'].includes(result) ? result : 'PREVIEW_FAILED', 1)
       return
     }
@@ -170,7 +184,7 @@ export async function runGoal({request, provider, confirmation, observe, execute
     report('goal_action', {step, action, state, reason})
     if (!allowed()) return
     if (state !== 'COMPLETED') {
-      if (state !== 'CANCELLED') reply('Could not verify ' + action + '.')
+      reply(actionFailure(action, reason))
       end(reason, step)
       return
     }

@@ -1,3 +1,4 @@
+import { signedFixture } from './signed-fixture.mjs'
 import { register as registerLifecycleCases } from './lifecycle.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -46,6 +47,7 @@ function fixture({ readState = dry, report, limits = {}, preplan, policy, manual
   })
   return { bot, acts, reports, halt, controller: halt.controller, shutdown,
     packet(text, globalIndex = 0, extra = {}) { bot._client.emit('playerChat', { sender: uuid, plainMessage: text, globalIndex, verified: true, ...extra }) },
+    ...(inference ? signedFixture(bot, uuid) : {}),
     async close() { shutdown.abort(); await flush(); halt.dispose() },
     get route() { return route } }
 }
@@ -59,8 +61,8 @@ test('water recognizes waterlogged blocks; STOP acknowledgement never claims ces
   assert.ok(isWater({ name: 'water' }))
   assert.ok(isWater({ name: 'oak_stairs', getProperties: () => ({ waterlogged: true }) }))
   assert.equal(isWater(null), false)
-  assert.equal(commandReply('follow', { accepted: true }), 'Following!')
-  assert.equal(commandReply('comeHere', { accepted: true }), 'Coming!')
+  assert.equal(commandReply('follow', { accepted: true }), 'Following you.')
+  assert.equal(commandReply('comeHere', { accepted: true }), 'Coming over.')
   assert.equal(commandReply('stop', { stopped: true }), null)
   assert.match(commandReply('stop', { haltState: 'acknowledged' }), /unverified/)
 })
@@ -407,7 +409,7 @@ test('malformed timestamp and missing session never yield independent signature 
     client.emit('player_chat', {
       senderUuid: uuid, globalIndex: 0, plainMessage: '!sara stop', timestamp: 'invalid', previousMessages: []
     })
-    const flags = wire.take({ sender: uuid, globalIndex: 0 })
+    const flags = wire.take({ sender: uuid, globalIndex: 0, plainMessage: '!sara stop' })
     assert.equal(flags.timestampPresent, false)
     assert.equal(flags.signedDeltaBeforeMs, null)
     assert.equal(flags.signedDeltaAfterMs, null)
@@ -535,9 +537,9 @@ test('authenticated gameplay status, look and pickup require observed effects', 
 })
 
 function confirmPreview(f, index) {
-  const preview = f.acts.findLast(([k,v])=>k==='chat' && v.includes('!sara confirm '))
+  const preview = f.acts.findLast(([k,v])=>k==='chat' && v.includes('!sara yes'))
   assert.ok(preview)
-  f.packet(preview[1].match(/!sara confirm [a-f0-9]+/)[0], index)
+  f.packet('!sara yes', index)
 }
 
 test('authenticated ask uses fresh observations, direct STOP discards late inference', async () => {
@@ -714,9 +716,12 @@ test('a replacement timeout revokes the previous offer and cannot create new aut
   try {
     f.packet('!sara ask walk to me',1);await flush()
     f.packet('!sara ask face me',2);await flush()
-    confirmPreview(f,3);await flush()
+    assert.equal(calls,1)
+    assert.ok(f.acts.some(([k,v])=>k==='chat' && v.includes('send the new request again')))
+    f.packet('!sara ask face me',3);await flush()
+    confirmPreview(f,4);await flush()
     assert.equal(calls,2)
-    assert.equal(f.acts.filter(([k,v])=>k==='chat'&&v.includes('!sara confirm ')).length,1)
+    assert.equal(f.acts.filter(([k,v])=>k==='chat'&&v.includes('!sara yes')).length,1)
     assert.ok(f.reports.some(r=>r.event==='goal_end'&&r.reason==='INFERENCE_REJECTED'))
     assert.ok(f.reports.some(r=>r.event==='confirmation_rejected'))
     assert.equal(f.controller.activeTaskId,null)
@@ -733,5 +738,198 @@ test('STOP in the same turn as a valid confirmation preempts the first step',asy
     assert.ok(!f.acts.some(([k,v])=>k==='goal'&&v))
     assert.ok(!f.reports.some(r=>r.event==='inference_intent'))
     assert.ok(f.reports.some(r=>r.event==='movement_command'&&r.kind==='stop'))
+  } finally { await f.close() }
+})
+
+test('exact handheld commands dispatch through the controller without an offer or inference',async()=>{
+  for (const [text,kind] of [
+    ['follow me','follow'],['follow','follow'],['come here','comeHere'],['come','comeHere'],
+    ['come-here','comeHere'],['look at me','look'],['look','look'],['collect','collect'],
+    ['pick up that item','collect'],['status','status'],['stop','stop'],['cancel','stop']
+  ]) {
+    let calls=0
+    const f=gameplayFixture({inference:{plan:async()=>{calls++}}})
+    try {
+      f.packet('!sara '+text,0)
+      await flush()
+      assert.ok(f.reports.some(r=>r.event==='movement_command' && r.kind===kind && r.accepted),text)
+      assert.equal(calls,0)
+      assert.equal(f.previews.length,0)
+      if (kind==='collect') {
+        assert.ok(f.acts.some(([k,v])=>k==='chat' && /nearest eligible drop/.test(v)))
+        assert.ok(f.acts.some(([k,v])=>k==='chat' && /No eligible drop/.test(v)))
+        assert.ok(!f.acts.some(([k,v])=>k==='chat' && /verified/i.test(v)))
+      }
+    } finally { await f.close() }
+  }
+})
+
+test('ambient, unsupported controls and malformed answers never enter inference',async()=>{
+  let calls=0
+  const f=gameplayFixture({inference:{plan:async()=>{calls++}}})
+  try {
+    let i=0
+    for (const text of ['yes','no','follow me','!sarafollow','!sara','!sara ask','!sara yes!',
+      '!sara confirm deadbeef1234','!sara no then follow','!sara cancel now','!sara stop and come',
+      '!sara yes123','!sara  yes','!sara ask yes','!sara ask !sara follow','!sara gather oak_log 1',
+      '!sara return','!sara follow\nme','!sara '+ 'x'.repeat(155)]) {
+      f.packet(text,i++)
+      await flush()
+    }
+    assert.equal(calls,0)
+    assert.deepEqual(f.controller.events,[])
+  } finally { await f.close() }
+})
+
+test('negated, ambiguous and compound requests cannot dispatch a direct action',async()=>{
+  for (const text of ["don't follow me",'follow me or come here','come here and pick up that item','ask follow me']) {
+    const prompts=[]
+    const f=gameplayFixture({inference:{plan:async p=>{
+      prompts.push(p)
+      return {plan:text.startsWith('come') ? ['come','collect'] : ['follow']}
+    }}})
+    try {
+      f.packet('!sara '+text,0)
+      await flush()
+      assert.equal(prompts.length,1)
+      assert.ok(prompts[0].endsWith('Player: '+text.replace(/^ask /,'')))
+      assert.equal(f.previews.length,text.startsWith("don't") ? 0 : 1)
+      f.packet('!sara no',1)
+      await flush()
+      f.packet('!sara yes',2)
+      await flush()
+      assert.deepEqual(f.controller.events,[])
+      if(f.previews.length) assert.ok(f.acts.some(([k,v])=>k==='chat' && v==='Plan cancelled.'))
+    } finally { await f.close() }
+  }
+})
+
+test('yes during inference or signed before preview cannot authorize a later offer',async()=>{
+  let release
+  const f=gameplayFixture({inference:{plan:()=>new Promise(r=>{release=r})}})
+  try {
+    f.packet('!sara please come over',0)
+    f.packet('!sara yes',1)
+    await flush()
+    assert.ok(f.acts.some(([k,v])=>k==='chat' && v==='Nothing to confirm.'))
+    release({plan:['come']})
+    await flush()
+    f.packet('!sara yes',2,{refs:[]})
+    await flush()
+    assert.deepEqual(f.controller.events,[])
+    f.packet('!sara yes',3)
+    await flush()
+    assert.ok(f.bot.pathfinder.goal)
+  } finally { await f.close() }
+})
+
+test('packed preview signature authorizes once even with duplicate global reindexing',async()=>{
+  const f=gameplayFixture({policy:'supervised-dry',inference:{plan:async()=>({plan:['come']})}})
+  try {
+    f.packet('!sara walk to me',0)
+    await flush()
+    const raw=f.packet('!sara yes',1,{packed:true,lead:180})
+    await flush()
+    assert.ok(f.bot.pathfinder.goal)
+    f.bot._client.emit('player_chat',{...raw,globalIndex:9})
+    await flush()
+    assert.equal(f.reports.filter(r=>r.event==='plan_confirmed').length,1)
+    assert.equal(f.reports.at(-1).event,'movement_ignored')
+    assert.doesNotMatch(JSON.stringify(f.reports),/publicKey|sessionUuid|previousMessages|Buffer|!sara/)
+  } finally { await f.close() }
+})
+
+test('changed signing session, invalid signature, out-of-order response or missing echo cannot approve',async()=>{
+  for (const mode of ['renew','tamper','index','missing','stale','future','failed']) {
+    const f=gameplayFixture({inference:{plan:async()=>({plan:['come']})}})
+    try {
+      if(mode==='missing') f.bot._client.write=()=>{}
+      if(mode==='failed') f.bot.chat=()=>false
+      f.packet('!sara walk to me',0)
+      await flush()
+      if(mode==='renew') f.renew()
+      f.packet('!sara yes',1,{tamper:mode==='tamper',index:mode==='index'?0:1,
+        lead:mode==='stale'?-430000:mode==='future'?5000:-100})
+      await flush()
+      assert.deepEqual(f.controller.events,[],mode)
+      assert.ok(!f.reports.some(r=>r.event==='plan_confirmed'),mode)
+    } finally {await f.close()}
+  }
+})
+
+test('unified two-step request uses one signed approval, one inference and verified completion',async()=>{
+  let calls=0
+  const f=gameplayFixture({inference:{plan:async()=>{calls++;return {plan:['come','look']}}}})
+  try {
+    f.bot.lookAt=async()=>{f.bot.entity.yaw=-Math.PI/2;f.bot.entity.pitch=0}
+    f.packet('!sara come here and look at me',0)
+    await flush()
+    assert.ok(f.acts.some(([k,v])=>k==='chat' && v==="I'll come over, then face you. Proceed? !sara yes or !sara no"))
+    assert.deepEqual(f.controller.events,[])
+    f.packet('!sara yes',1)
+    await flush()
+    assert.deepEqual(f.reports.filter(r=>r.event==='inference_intent').map(r=>r.action),['come'])
+    f.bot.entity.position.x=3.5
+    f.bot.emit('goal_reached')
+    await flush()
+    assert.equal(calls,1)
+    assert.equal(f.previews.length,1)
+    assert.deepEqual(f.reports.filter(r=>r.event==='goal_action').map(r=>[r.action,r.state]),
+      [['come','COMPLETED'],['look','COMPLETED']])
+  } finally { await f.close() }
+})
+
+test('commander session rotation after approval preempts dispatch and later steps',async()=>{
+  for(const beforeFirst of [true,false]) {
+    const f=gameplayFixture({inference:{plan:async()=>({plan:['come','look']})}})
+    try {
+      f.packet('!sara come closer then turn to me',0)
+      await flush()
+      f.packet('!sara yes',1)
+      if(!beforeFirst) await flush()
+      f.renew()
+      await flush()
+      if(!beforeFirst) {
+        assert.ok(f.bot.pathfinder.goal)
+        f.bot.entity.position.x=3.5
+        f.bot.emit('goal_reached')
+        await flush()
+      }
+      assert.deepEqual(f.reports.filter(r=>r.event==='inference_intent').map(r=>r.action),beforeFirst?[]:['come'])
+    } finally {await f.close()}
+  }
+})
+
+test('identical preview after decline has new authority and rejects the first acknowledgement',async()=>{
+  const f=gameplayFixture({inference:{plan:async()=>({plan:['come']})}})
+  try {
+    f.packet('!sara walk over',0)
+    await flush()
+    f.packet('!sara no',1)
+    await flush()
+    f.packet('!sara walk over',2)
+    await flush()
+    assert.equal(f.previews.length,2)
+    assert.notDeepEqual(f.previews[0],f.previews[1])
+    f.packet('!sara yes',3,{refs:[f.previews[0]]})
+    await flush()
+    assert.deepEqual(f.controller.events,[])
+    f.packet('!sara yes',4,{refs:f.previews})
+    await flush()
+    assert.ok(f.bot.pathfinder.goal)
+  } finally { await f.close() }
+})
+
+test('a safety cancellation explains the failed approach without claiming arrival',async()=>{
+  const f=gameplayFixture({inference:{plan:async()=>({plan:['come','look']})},
+    preplan:{status:'noPath',path:[]}})
+  try {
+    f.packet('!sara walk over then face me',0)
+    await flush()
+    f.packet('!sara yes',1)
+    await flush()
+    assert.ok(f.acts.some(([k,v])=>k==='chat' && /couldn't verify a safe route/.test(v)))
+    assert.ok(!f.acts.some(([k,v])=>k==='chat' && /Reached your location/.test(v)))
+    assert.deepEqual(f.reports.filter(r=>r.event==='inference_intent').map(r=>r.action),['come'])
   } finally { await f.close() }
 })

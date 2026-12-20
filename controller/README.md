@@ -2,7 +2,7 @@
 
 The controller remains dependency-free and accepts deterministic authenticated command envelopes. The separate `connection/` adapter uses pinned Mineflayer/pathfinder dependencies and integrates the reviewed `navigation/` safety monitor.
 
-Commands: `!sara follow`, `!sara come-here` (also `come here` and `come`), `!sara stop` (also `cancel`), `!sara return`, and `!sara gather <oak_log|spruce_log|birch_log> <1..32>`. The movement chat adapter admits only follow, come-here and STOP; gather/return remain unavailable there.
+Use [the gameplay chat guide](connection/README.md#gameplay-chat) for immediate follow, approach, look, collection, status and STOP commands. In supervised play other requests use one local inference and require a single approval for the whole non-STOP plan. The lower-level controller also recognizes return and gather for offline adapters. Neither is available in movement chat.
 
 The trusted envelope helper is a boundary, not an authenticator. Name-only chat never establishes authority. Movement admission requires the configured commander UUID, protocol-verified chat, encrypted transport, matching player roster and a strictly increasing packet index.
 
