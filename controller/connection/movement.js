@@ -495,13 +495,13 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   async function playerChat(packet) {
     const { allowSupervisedClockSkew, ...wire } = options.chatWire.take(packet)
     if (!isCommandCandidate(packet?.plainMessage)) return
-    // Recognition for diagnostics is deliberately broader than admission.
-    // Never forward the packet, text, signer or signature to the owner sink.
-    if (ownerBound && packet.plainMessage !== '!sara stop') {
+    // The wire proof covers the original text. Only the parser decides intent.
+    const command = parseCommand(packet.plainMessage)
+    if (ownerBound && command?.kind !== 'stop') {
+      // Recognize malformed STOP attempts for private diagnostics only.
       if (/^\s*!sara\s+(?:stop|cancel)/i.test(packet.plainMessage)) refuseStop('STOP_TEXT')
       return
     }
-    const command = parseCommand(packet.plainMessage)
     const request = options.inference ? goalRequest(packet.plainMessage) : null
     const id = options.inference ? confirmationId(packet.plainMessage) : null
     const index = packet.globalIndex
@@ -516,7 +516,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       commandParsed: movementCommands.has(command?.kind) || request !== null || id !== null
     }
     const signatureVerified = packet.verified === true
-    // Only the exact STOP above reaches this point for an executive owner.
+    // Only a parsed STOP reaches this point for an executive owner.
     // The pin marks *any* future lead unverified. The wire proof requires
     // a valid signature, intact advancing session and the existing 250 ms bound.
     const signatureAccepted = signatureVerified ||

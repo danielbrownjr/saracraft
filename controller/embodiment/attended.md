@@ -42,16 +42,19 @@ An acknowledged halt and cleared local inputs cannot prove physical cessation.
 
 ### Secondary signed STOP
 
-Use the owner console first. Exact, case-sensitive `!sara stop` is an
-additional stop-only input on the encrypted connection. It requires the
-authenticated commander in the roster, a fresh global index, a matching
-signed body, an intact advancing signing session and no unsigned decoration.
-The pinned client marks future messages unverified. Only for this exact
-command, the existing independent signature and session proof can also
-admit a positive lead up to and including 250 ms. A timestamp alone grants
-nothing. This does not alter the clock policy for other commands.
+Use the owner console first. On the encrypted connection, the
+[command parser](../src/commands.js) accepts `!sara stop` and `!sara cancel`
+regardless of capitalization or surrounding whitespace. Use one space
+between words and no arguments. The original signed message must match
+exactly, including case and whitespace. Admission requires the authenticated
+commander in the roster, a fresh global index, an intact advancing signing
+session and no unsigned decoration.
 
-A recognizable refused STOP (including a cancel alias or altered text)
+The pinned client marks future messages unverified. For these STOP forms
+only, the existing independent signature and session proof can admit a
+positive lead up to and including 250 ms. A timestamp alone grants nothing.
+
+A recognizable refused STOP, including altered text or extra arguments,
 produces a private `SIGNED_STOP_REFUSED` event with a fixed reason code.
 No chat, signature, identifier or timestamp is returned. A refusal leaves
 the action alone. Chat may be delayed, absent, invalid or unavailable

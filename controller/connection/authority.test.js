@@ -320,10 +320,14 @@ async function signedApproach(t) {
   return { ...f, send, task, before, verified, refusals, stillMoving, stops: () => stops }
 }
 
-for (const lead of [-10, 5, 20, 185, 250]) {
-  test('owner signed STOP revokes active authority synchronously at ' + lead + ' ms', async t => {
+for (const [lead, text] of [
+  [-10, '!sara stop'], [5, '!sara stop'], [20, '!sara stop'], [185, '!sara stop'], [250, '!sara stop'],
+  [-10, '!Sara stop'], [20, '!sara STOP'], [185, '!sara stop '],
+  [-10, '!sara cancel'], [250, ' !SaRa CaNcEl ']
+]) {
+  test('owner signed ' + JSON.stringify(text) + ' revokes active authority synchronously at ' + lead + ' ms', async t => {
     const f = await signedApproach(t)
-    f.send({ lead })
+    f.send({ lead, text })
     assert.deepEqual(f.verified, [lead < 0])
     assert.equal(f.stops(), 1)
     assert.equal(f.state.valid, false)
@@ -351,9 +355,14 @@ for (const [name, packet, reason] of [
   ['altered signed body', { signedText: '!sara look' }, 'SIGNATURE'],
   ['invalid index', { globalIndex: -1 }, 'INDEX'],
   ['extra arguments', { text: '!sara stop private-data' }, 'STOP_TEXT'],
-  ['alias', { text: '!sara cancel', lead: -10 }, 'STOP_TEXT'],
-  ['case variation', { text: '!sara STOP', lead: -10 }, 'STOP_TEXT'],
-  ['extra whitespace', { text: ' !sara  stop ' }, 'STOP_TEXT']
+  ['ambiguous alias', { text: '!sara cancel stop' }, 'STOP_TEXT'],
+  ['unrecognized suffix', { text: '!sara stopping' }, 'STOP_TEXT'],
+  ['extra internal whitespace', { text: ' !sara  stop ' }, 'STOP_TEXT'],
+  ['alias past ceiling', { text: '!sara CANCEL ', lead: 251 }, 'CLOCK'],
+  ['alias from another player', { text: '!sara cancel', sender: other }, 'COMMANDER'],
+  ['alias from another session', { text: '!sara cancel', signingSession: other }, 'SIGNATURE'],
+  ['altered case after signing', { text: '!Sara stop', signedText: '!sara stop' }, 'SIGNATURE'],
+  ['added space after signing', { text: '!sara stop ', signedText: '!sara stop' }, 'SIGNATURE']
 ]) {
   test('owner refuses STOP with ' + name + ' and reports only a fixed code', async t => {
     const f = await signedApproach(t)
@@ -363,16 +372,27 @@ for (const [name, packet, reason] of [
   })
 }
 
-test('an already processed signature cannot stop a session on replay at a fresh global index', async t => {
+test('a signed STOP cannot authenticate a different projection of the same command', async t => {
   const f = await signedApproach(t)
-  f.bot._client.cipher = null
-  f.send({ lead: -10 })
-  f.bot._client.cipher = {}
-  f.send({ lead: -10, globalIndex: 1 })
-  assert.deepEqual(f.verified, [true, true])
+  f.bot._client.prependOnceListener('playerChat', packet => { packet.plainMessage = '!sara stop' })
+  f.send({ lead: -10, text: '!Sara stop ' })
+  assert.deepEqual(f.verified, [true])
   f.stillMoving()
-  assert.deepEqual(f.refusals().map(r => r.reason), ['TRANSPORT', 'SIGNATURE'])
+  assert.deepEqual(f.refusals(), [{ event: 'signed_stop_refused', reason: 'SIGNATURE' }])
 })
+
+for (const text of ['!sara stop', '!Sara CANCEL']) {
+  test('replaying signed ' + text + ' at a fresh global index cannot stop a session', async t => {
+    const f = await signedApproach(t)
+    f.bot._client.cipher = null
+    f.send({ lead: -10, text })
+    f.bot._client.cipher = {}
+    f.send({ lead: -10, text, globalIndex: 1 })
+    assert.deepEqual(f.verified, [true, true])
+    f.stillMoving()
+    assert.deepEqual(f.refusals().map(r => r.reason), ['TRANSPORT', 'SIGNATURE'])
+  })
+}
 
 test('future-dated ordinary signed commands cannot cross the owner boundary', async t => {
   const f = await signedApproach(t)
