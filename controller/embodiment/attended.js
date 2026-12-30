@@ -26,9 +26,13 @@ function authenticated(bot) {
 
 function findCommander(bot, id) {
   const matches = Object.values(bot.players ?? {}).filter(p => uuid(p.uuid) === uuid(id))
+  // Only absence is retriable. An ambiguous or inconsistent identity is terminal.
+  if (!matches.length || (matches.length === 1 && matches[0].entity == null)) return null
   const entity = matches.length === 1 && matches[0].entity
   if (entity && uuid(entity.uuid) === uuid(id) && entity.isValid !== false &&
-      entity !== bot.entity && bot.entities?.[entity.id] === entity) return entity
+      entity !== bot.entity && Number.isSafeInteger(entity.id) && bot.entities?.[entity.id] === entity &&
+      !Object.values(bot.entities).some(other => other !== entity && uuid(other?.uuid) === uuid(id))) return entity
+  return false
 }
 
 // One connection, one owner-created grant, one private socket. No automatic
@@ -48,6 +52,7 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
   const records = []
   const record = value => records.push({ value, at: Date.now() })
   const connection = new AbortController()
+  const startupDeadline = performance.now() + 30_000
   let transportClosed = false
   let bot, session, serving, player, self, signingSession, signingId
   const stop = () => { void session?.stop(); connection.abort() }
@@ -59,11 +64,13 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
     if (ownerSignal.aborted) return 'STOP'
     if (executiveSignal.aborted || connection.signal.aborted) return 'DISCONNECTED'
     if (isInhibited() !== false) return 'INHIBITED'
-    if (player) {
+    if (!session?.initialized && performance.now() >= startupDeadline) return 'EXPIRED'
+    if (self) {
       if (!authenticated(bot) || bot._client._session !== signingSession || signingSession.uuid !== signingId ||
           bot.entity !== self || self.isValid === false || bot.entities?.[self.id] !== self ||
           !Number.isFinite(bot.health) || bot.health <= 0) return 'DISCONNECTED'
-      if (findCommander(bot, commander) !== player) return 'TARGET_CHANGED'
+      const current = findCommander(bot, commander)
+      if (current === false || (player && current !== player)) return 'TARGET_CHANGED'
     }
     return null
   }
@@ -87,20 +94,27 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
         }
         return bot
       },
+      admitMovement() {
+        if (!self) {
+          self = bot.entity
+          signingSession = bot._client._session
+          signingId = signingSession?.uuid
+        }
+        if (!self || !session.ready) return false
+        player = findCommander(bot, commander)
+        return player === null ? 'waiting' : Boolean(player)
+      },
       onClosing() { void session?.disconnect() },
       report(event) {
         if (event === 'disconnected') transportClosed = true
         if (event !== 'movement_ready') return
         try {
-          player = findCommander(bot, commander)
-          self = bot.entity
-          signingSession = bot._client._session
-          signingId = signingSession?.uuid
-          if (!player || !session.ready) return lost()
+          const startupMs = Math.ceil(startupDeadline - performance.now())
+          if (startupMs <= 0 || !player || !session.ready) return lost()
           record({ type: 'objective', text: objective })
-          serving = serveSession({ session, directory, report: notify })
+          serving = serveSession({ session, directory, startupMs, report: notify })
             .then(owner => {
-              if (!session.signal.aborted) {
+              if (session.ready) {
                 // The trusted supervisor stages only the objective and bounded
                 // untrusted data. Neither is evaluated here or used as policy.
                 try { Promise.resolve(ready({ path: owner.path, objective, context })).catch(stop) }

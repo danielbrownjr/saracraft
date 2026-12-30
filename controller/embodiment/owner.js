@@ -59,6 +59,7 @@ async function listen({ session, directory, startupMs, report }) {
   if (!session.ready || !Number.isSafeInteger(startupMs) || startupMs < 1 || startupMs > 30_000) {
     throw new Error('Session unavailable')
   }
+  const deadline = performance.now() + startupMs
   const dir = resolve(directory)
   const path = join(dir, 'mcp.sock')
   if (Buffer.byteLength(path) > 103) throw new RangeError('Socket path too long')
@@ -66,7 +67,7 @@ async function listen({ session, directory, startupMs, report }) {
   mkdirSync(dir, { mode: 0o700 })
   const server = createServer()
   const done = Promise.withResolvers()
-  let client, startup, deadline
+  let client, startup
   function disconnect() {
     client?.destroy()
     void session.disconnect()
@@ -136,7 +137,7 @@ async function listen({ session, directory, startupMs, report }) {
         ready()
       })
     })
-    if (session.signal.aborted) throw new Error('Session closed')
+    if (!session.ready || performance.now() >= deadline) throw new Error('Session closed')
     chmodSync(path, 0o600)
   } catch {
     if (server.listening) server.close()
@@ -144,8 +145,7 @@ async function listen({ session, directory, startupMs, report }) {
     try { rmdirSync(dir) } catch {}
     throw new Error('Owner socket unavailable')
   }
-  deadline = performance.now() + startupMs
-  startup = setTimeout(expireStartup, startupMs)
+  startup = setTimeout(expireStartup, Math.ceil(deadline - performance.now()))
   report({ event: 'READY' })
   return { path, session, done: done.promise }
 }

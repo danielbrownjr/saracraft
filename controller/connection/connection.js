@@ -35,7 +35,7 @@ export function classify(source, error) {
 // The caller owns the shutdown signal. Only transport failures before spawn are retried.
 export async function verifyConnection({ createBot, config, report, signal, timeoutMs = 30_000,
   heartbeatMs = 5_000, closeMs = 5_000, retryDelayMs = 2_000, stay = false, sessionMs = 480_000,
-  onClosing = () => {}, maxAttempts = 2, supervised = false }) {
+  onClosing = () => {}, admitMovement, maxAttempts = 2, supervised = false }) {
   checkTarget(config)
   if (typeof supervised !== 'boolean' || typeof stay !== 'boolean' || !Number.isFinite(sessionMs) || sessionMs <= 0 || sessionMs > (supervised && stay ? 1_500_000 : 480_000) ||
       !Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 2) {
@@ -44,7 +44,7 @@ export async function verifyConnection({ createBot, config, report, signal, time
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (signal?.aborted) return false
     report('connecting', { attempt })
-    const outcome = await observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, stay, sessionMs, onClosing)
+    const outcome = await observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, stay, sessionMs, onClosing, admitMovement)
     if (outcome.ok) return true
     if (attempt === maxAttempts || outcome.spawned || signal?.aborted ||
         !['network', 'disconnection'].includes(outcome.category) || !outcome.closed) return false
@@ -56,7 +56,7 @@ export async function verifyConnection({ createBot, config, report, signal, time
   return false
 }
 
-function observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, stay, sessionMs, onClosing) {
+function observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, stay, sessionMs, onClosing, admitMovement) {
   return new Promise(resolve => {
     let bot
     try {
@@ -78,7 +78,14 @@ function observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, sta
     const timeout = setTimeout(() => finish('network'), timeoutMs)
     const heartbeat = setInterval(() => report('heartbeat', { spawned, world, presence }), heartbeatMs)
 
+    function clearReadiness() {
+      clearTimeout(timeout)
+      bot.removeListener('playerJoined', player)
+      bot.removeListener('playerUpdated', player)
+      bot.removeListener('entitySpawn', complete)
+    }
     function closeMovement() {
+      clearReadiness()
       try {
         const result = onClosing(bot)
         if (result && typeof result.then === 'function') {
@@ -122,13 +129,21 @@ function observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, sta
     }
     function abort() { finish('shutdown') }
     function complete() {
-      if (!spawned || !world || !presence || ready) return
+      if (outcome || ready || !spawned || !world || !presence) return
+      // First presence can be self. Keep the original timeout armed while
+      // the attended owner waits for its commander's later spawn packet.
+      if (admitMovement !== undefined) {
+        let result
+        try { result = admitMovement() } catch { return finish('movement_admission') }
+        if (outcome || result === 'waiting') return
+        if (result !== true) return finish('movement_admission')
+      }
       ready = true
+      clearReadiness()
       if (!stay) finish()
       else {
-        clearTimeout(timeout)
-        report('movement_ready', { durationSeconds: sessionMs / 1000 })
         sessionTimer = setTimeout(() => finish(), sessionMs)
+        report('movement_ready', { durationSeconds: sessionMs / 1000 })
       }
     }
     bot.on('login', () => { if (!outcome) report('login') })
@@ -145,13 +160,15 @@ function observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, sta
       complete()
     })
     function player(player) {
-      if (outcome || presence || !player?.uuid) return
+      if (outcome || !player?.uuid) return
+      if (presence) return complete()
       presence = true
       report('player_presence', { self: player.uuid.replaceAll('-', '').toLowerCase() === identity.uuid.replaceAll('-', '') })
       complete()
     }
     bot.on('playerJoined', player)
     bot.on('playerUpdated', player)
+    if (admitMovement !== undefined) bot.on('entitySpawn', complete)
     bot.on('error', error => finish(classify('error', error)))
     bot.on('kicked', reason => finish(classify('kicked', reason)))
     bot.once('end', () => {

@@ -26,7 +26,12 @@ Only the authorized socket is mounted for the relay.
 | `report` | Nonblocking private event sink. Capture READY, INITIALIZED, ACTIVE and CLOSED. Keep raw packets, chats, credentials and process output out of reports. |
 
 The owner restricts the connection to one attempt. It observes wire metadata
-before spawn. The startup deadline is 30 seconds from socket readiness. MCP
+before spawn. One monotonic 30-second startup budget covers connection,
+spawn, first chunk, roster and commander arrival, socket handoff and MCP
+initialization. The first player listed may be the bot. Wait for exactly
+one valid commander entity. Missing roster or entity data keeps the socket
+closed. Ambiguity, invalid identity, loss, STOP, inhibit or timeout ends
+the attempt. No readiness event restarts the clock. Successful MCP
 initialization starts a monotonic lifetime of at most 60 seconds. The owner
 rechecks identity, inhibition, session liveness and time on requests, a 50 ms
 watchdog and synchronous actuation boundaries, including physics consumption

@@ -3,7 +3,7 @@ import { mkdtempSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { setTimeout as wait } from 'node:timers/promises'
+import { setTimeout as wait, setImmediate as turn } from 'node:timers/promises'
 import minecraftData from 'minecraft-data'
 import { runAttended } from '../embodiment/attended.js'
 import { openGameMemory } from '../embodiment/game-memory.js'
@@ -52,8 +52,9 @@ function setup(t, { interrupt = false, ttlMs = 5000 } = {}) {
     }
   }
   const staged = Promise.withResolvers()
-  const state = { inhibited: false, launches: 0 }
+  const state = { inhibited: false, launches: 0, events: [] }
   const options = {
+    report: event => state.events.push(event),
     directory, memoryDirectory, worldEpoch: 'fixture', commanderUuid,
     ownerSignal: owner.signal, executiveSignal: executive.signal, ready: staged.resolve,
     grant: { actions: [come, collect, look], budget: 2, ttlMs },
@@ -92,7 +93,7 @@ function setup(t, { interrupt = false, ttlMs = 5000 } = {}) {
     refresh()
     return { ...client, stage, done }
   }
-  return { start, bot, executive, owner, options, state, memory }
+  return { start, bot, executive, owner, options, state, memory, staged }
 }
 
 test('a real relay drives verified adapter outcomes, independent of untrusted memory', deadline, async t => {
@@ -224,3 +225,110 @@ test('active MCP cancellation revokes the live binding before the next frame', d
   assert.ok(result.controlsCleared && result.transportClosed)
   assert.equal(await client.read(), null)
 })
+
+// Reproduce a first chunk with only self present. Advance monotonic time
+// independently of the timer queue so a late packet cannot win a timer race.
+async function waiting(t, beforeReady = 0, selfOnly = false) {
+  const f = setup(t)
+  const { bot, options } = f
+  const roster = bot.players.target
+  const entity = roster.entity
+  delete bot.entities[entity.id]
+  roster.entity = undefined
+  if (selfOnly) bot.players.target = { uuid: identity.uuid }
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  function advance(ms, fire = true) {
+    now += ms
+    if (fire) t.mock.timers.tick(ms)
+  }
+  function arrive() {
+    bot.players.target = roster
+    bot.players.target.entity = entity
+    bot.entities[entity.id] = entity
+    bot.emit('entitySpawn', entity)
+  }
+  const timers = new Set()
+  for (const kind of ['Timeout', 'Interval']) {
+    const schedule = globalThis['set' + kind], clear = globalThis['clear' + kind]
+    t.mock.method(globalThis, 'set' + kind, (callback, ms, ...args) => {
+      const handle = schedule(callback, ms, ...args)
+      timers.add(handle)
+      return handle
+    })
+    t.mock.method(globalThis, 'clear' + kind, handle => { timers.delete(handle); clear(handle) })
+  }
+  const done = runAttended(options)
+  advance(beforeReady)
+  await turn()
+  assert.equal(existsSync(options.directory), false)
+  assert.equal(f.state.events.length, 0)
+  return { ...f, advance, arrive, done, timers }
+}
+
+function noWaiters(bot) {
+  for (const event of ['playerJoined', 'playerUpdated', 'entitySpawn']) {
+    assert.equal(bot.listenerCount(event), 0, event)
+  }
+}
+
+for (const ms of [1, 50, 29_999]) {
+  test('R1 accepts a unique commander arriving after ' + ms + ' ms without a new startup budget', deadline, async t => {
+    const f = await waiting(t, 0, ms === 50)
+    f.advance(ms)
+    f.arrive()
+    const stage = await Promise.race([f.staged.promise, f.done.then(() => assert.fail('premature close'))])
+    assert.ok(existsSync(stage.path))
+    f.arrive()
+    assert.equal(f.state.events.filter(e => e.event === 'READY').length, 1)
+    f.advance(30_000 - ms)
+    const result = await f.done
+    assert.equal(f.state.launches, 1)
+    assert.ok(result.transportClosed && result.controlsCleared)
+    assert.deepEqual(result.outcomes, [])
+    assert.equal(existsSync(stage.path), false)
+    noWaiters(f.bot)
+    assert.equal(f.timers.size, 0)
+  })
+}
+
+for (const event of ['timeout', 'late packet', 'STOP', 'inhibit', 'disconnect', 'executive loss',
+  'ambiguous roster', 'invalid identity', 'expired certificate', 'changed signing session']) {
+  test('R1 closes before admission on ' + event + ' and ignores late arrival', deadline, async t => {
+    const f = await waiting(t, 20_000)
+    const { bot } = f
+    assert.ok(bot.listenerCount('playerUpdated') > 0)
+    switch (event) {
+      case 'timeout': f.advance(10_000); break
+      case 'late packet': f.advance(10_000, false); f.arrive(); break
+      case 'STOP': f.owner.abort(); break
+      case 'inhibit': f.state.inhibited = true; f.advance(50); break
+      case 'disconnect': bot.emit('end'); break
+      case 'executive loss': f.executive.abort(); break
+      case 'ambiguous roster':
+        bot.players.second = bot.players.target
+        bot.emit('playerJoined', bot.players.second)
+        break
+      case 'invalid identity':
+        bot.players.target.entity = bot.entity
+        bot.emit('playerUpdated', bot.players.target)
+        break
+      case 'expired certificate': bot._client.profileKeys.expiresOn = new Date(0); f.advance(50); break
+      case 'changed signing session': bot._client._session = { uuid: 'other' }; f.advance(50); break
+    }
+    const result = await f.done
+    assert.equal(result.memoryRecords, 0)
+    assert.equal(result.transportClosed, true)
+    if (event === 'STOP') assert.equal(result.reason, 'STOP')
+    if (event === 'inhibit') assert.equal(result.reason, 'INHIBITED')
+    noWaiters(bot)
+    assert.equal(f.timers.size, 0)
+    f.arrive()
+    f.advance(100_000)
+    await turn()
+    assert.equal(existsSync(f.options.directory), false)
+    assert.deepEqual(f.state.events, [])
+    assert.equal(f.state.launches, 1)
+  })
+}
