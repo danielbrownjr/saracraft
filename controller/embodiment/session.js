@@ -54,7 +54,12 @@ function openSession(grant, live) {
     { scenario, signal: lifetime.signal })
   const { bot, movements } = world
   const telemetry = world.telemetry ?? createTelemetry(bot)
-  const halt = enableMovement(bot, live ? live.commanderUuid : SIMULATION_TARGET, () => {}, {
+  // Only the bounded STOP disposition reaches the private owner sink.
+  // Never forward general movement events or chat to MCP or memory.
+  function movementReport(event, details) {
+    if (event === 'signed_stop_refused') live?.report({ event: 'SIGNED_STOP_REFUSED', reason: details.reason })
+  }
+  const halt = enableMovement(bot, live ? live.commanderUuid : SIMULATION_TARGET, movementReport, {
     telemetry, movements, ...(live && {
       bindExecutive: bind, ownerStop: () => close('STOP'),
       authority: () => busy && expires !== undefined && !revoked()

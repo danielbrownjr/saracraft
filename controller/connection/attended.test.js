@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, existsSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { generateKeyPairSync, sign } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -332,3 +334,41 @@ for (const event of ['timeout', 'late packet', 'STOP', 'inhibit', 'disconnect', 
     assert.equal(f.state.launches, 1)
   })
 }
+
+test('R2 private refusal preserves the active approach and a signed skewed STOP revokes the owner', deadline, async t => {
+  const f = setup(t, { interrupt: true })
+  const client = f.bot._client
+  const require = createRequire(import.meta.url)
+  const { concat } = require('minecraft-protocol/src/transforms/binaryStream')
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const keyBytes = publicKey.export({ format: 'der', type: 'spki' })
+  const session = '00000000-0000-4000-8000-000000000005'
+  client.version = target.version
+  require('minecraft-protocol/src/client/chat')(client, {})
+  client.emit('player_info', { data: [{ uuid: commanderUuid, chatSession: { uuid: session, publicKey: { keyBytes } } }] })
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const send = (index, lead) => {
+    const timestamp = BigInt(now + lead), text = '!sara stop'
+    const payload = concat('i32', 1, 'UUID', commanderUuid, 'UUID', session, 'i32', index, 'i64', 0n,
+      'i64', timestamp / 1000n, 'i32', Buffer.byteLength(text), 'pstring', text, 'i32', 0)
+    client.emit('player_chat', { senderUuid: commanderUuid, globalIndex: index, index, plainMessage: text,
+      salt: 0n, timestamp, signature: sign('RSA-SHA256', payload, privateKey), previousMessages: [] })
+  }
+  const launch = await f.start()
+  launch.send(tool('active', come))
+  for (let i = 0; i < 100 && !f.bot.controlState.forward; i++) await wait(5)
+  assert.ok(f.bot.controlState.forward)
+  send(0, 251)
+  assert.deepEqual(f.state.events.at(-1), { event: 'SIGNED_STOP_REFUSED', reason: 'CLOCK' })
+  assert.ok(f.bot.controlState.forward)
+  send(1, 185)
+  assert.equal(f.bot.controlState.forward, false)
+  assert.equal(f.bot.pathfinder.goal, null)
+  const receipt = await launch.done
+  assert.equal(receipt.reason, 'STOP')
+  assert.deepEqual(receipt.outcomes, [{ kind: 'comeHere', state: 'CANCELLED', reason: 'STOP' }])
+  assert.ok(receipt.controlsCleared && receipt.transportClosed && !receipt.movementStopped)
+  assert.deepEqual(f.state.events.map(e => e.event), ['READY', 'INITIALIZED', 'ACTIVE', 'SIGNED_STOP_REFUSED', 'CLOSED'])
+  t.diagnostic(JSON.stringify(f.state.events))
+})

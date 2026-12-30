@@ -14,7 +14,7 @@ const safe = () => ({ air: 300, inWater: false, nextStepInWater: false,
 
 // Instrument the actual movement adapter and controller. No Minecraft client.
 function fixture(t, options = {}) {
-  const effects = []
+  const effects = [], reports = []
   const signal = new AbortController()
   const target = { id: 2, position: new Vec3(5, 64, 0) }
   const bot = new EventEmitter()
@@ -52,7 +52,7 @@ function fixture(t, options = {}) {
   bot.look = async () => { effects.push('look'); bot.entity.yaw = -Math.PI / 2; bot.entity.pitch = 0 }
   bot.lookAt = async () => bot.look()
   let dispatch
-  const halt = enableMovement(bot, commander, () => {}, {
+  const halt = enableMovement(bot, commander, (event, data) => reports.push({ event, ...data }), {
     signal: signal.signal, bindExecutive: fn => { dispatch = fn },
     authority: () => state.valid && state.time < 60_000,
     movements: { blocksToAvoid: new Set(), exclusionAreasStep: [] },
@@ -77,7 +77,7 @@ function fixture(t, options = {}) {
     assert.equal(bot.jumpQueued, false)
     assert.ok(Object.values(bot.controlState).every(value => value === false))
   }
-  return { bot, command, start, signal, state, effects, idle, halt, route, target }
+  return { bot, command, start, signal, state, effects, idle, halt, route, target, reports }
 }
 
 test('approach waits through route reset, checks a new step and verifies arrival after path.shift()', async t => {
@@ -267,4 +267,119 @@ test('owner-bound movement ignores ordinary chat and invokes only signed command
   f.idle()
   assert.equal((await task.completion).state, 'CANCELLED')
   assert.deepEqual(f.effects, before)
+})
+
+// Fixed wall clock for the real wire proof and the pinned handler's Date.now().
+// The movement fixture and the monotonic session limits need no clock changes.
+const require = createRequire(import.meta.url)
+const { concat } = require('minecraft-protocol/src/transforms/binaryStream')
+const installChat = require('minecraft-protocol/src/client/chat')
+const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+const session = '00000000-0000-4000-8000-000000000002'
+const other = '00000000-0000-4000-8000-000000000003'
+const wall = 1800000000000
+
+async function signedApproach(t) {
+  t.mock.method(Date, 'now', () => wall)
+  let stops = 0
+  const f = fixture(t, { ownerStop() {
+    stops++
+    f.state.valid = false
+    return f.halt.controller.stop()
+  } })
+  t.after(() => f.halt.controller.stop())
+  const client = f.bot._client
+  client.version = '1.21.11'
+  installChat(client, {})
+  const keyBytes = publicKey.export({ format: 'der', type: 'spki' })
+  client.emit('player_info', { data: [commander, other].map(uuid => ({ uuid,
+    chatSession: { uuid: session, publicKey: { keyBytes } } })) })
+  const verified = []
+  client.on('playerChat', packet => verified.push(packet.verified))
+  function send({ lead = 185, sender = commander, signingSession = session, text = '!sara stop',
+    signedText = text, index = 0, globalIndex = index, corrupt, unsigned, decorated } = {}) {
+    const timestamp = BigInt(wall + lead)
+    const body = concat('i32', 1, 'UUID', sender, 'UUID', signingSession, 'i32', index, 'i64', 0n,
+      'i64', timestamp / 1000n, 'i32', Buffer.byteLength(signedText), 'pstring', signedText, 'i32', 0)
+    const signature = unsigned ? undefined : sign('RSA-SHA256', body, privateKey)
+    if (corrupt) signature[0] ^= 1
+    client.emit('player_chat', { senderUuid: sender, globalIndex, index, plainMessage: text,
+      timestamp, salt: 0n, signature, previousMessages: [],
+      unsignedChatContent: decorated ? { type: 'string', value: text } : undefined })
+  }
+  const task = await f.start()
+  const before = [...f.effects]
+  const refusals = () => f.reports.filter(r => r.event === 'signed_stop_refused')
+  function stillMoving() {
+    assert.equal(stops, 0)
+    assert.equal(f.state.valid, true)
+    assert.equal(f.halt.controller.activeTaskId, task.taskId)
+    assert.ok(f.bot.controlState.forward && f.bot.jumpQueued)
+    assert.deepEqual(f.effects, before)
+  }
+  return { ...f, send, task, before, verified, refusals, stillMoving, stops: () => stops }
+}
+
+for (const lead of [-10, 5, 20, 185, 250]) {
+  test('owner signed STOP revokes active authority synchronously at ' + lead + ' ms', async t => {
+    const f = await signedApproach(t)
+    f.send({ lead })
+    assert.deepEqual(f.verified, [lead < 0])
+    assert.equal(f.stops(), 1)
+    assert.equal(f.state.valid, false)
+    f.idle()
+    const final = await f.task.completion
+    assert.equal(final.state, 'CANCELLED')
+    assert.equal(final.reason, 'STOP')
+    assert.equal(final.movementStopped, false)
+    f.bot.setControlState('forward', true)
+    await f.bot.look()
+    assert.deepEqual(f.effects, f.before)
+    assert.deepEqual(f.refusals(), [])
+    f.idle()
+  })
+}
+
+for (const [name, packet, reason] of [
+  ['lead 251 ms', { lead: 251 }, 'CLOCK'],
+  ['expired', { lead: -430000 }, 'CLOCK'],
+  ['bad signature', { corrupt: true }, 'SIGNATURE'],
+  ['unsigned', { unsigned: true }, 'SIGNATURE'],
+  ['different sender with valid signature', { sender: other }, 'COMMANDER'],
+  ['wrong signing session', { signingSession: other }, 'SIGNATURE'],
+  ['unsigned decoration', { decorated: true }, 'SIGNATURE'],
+  ['altered signed body', { signedText: '!sara look' }, 'SIGNATURE'],
+  ['invalid index', { globalIndex: -1 }, 'INDEX'],
+  ['extra arguments', { text: '!sara stop private-data' }, 'STOP_TEXT'],
+  ['alias', { text: '!sara cancel', lead: -10 }, 'STOP_TEXT'],
+  ['case variation', { text: '!sara STOP', lead: -10 }, 'STOP_TEXT'],
+  ['extra whitespace', { text: ' !sara  stop ' }, 'STOP_TEXT']
+]) {
+  test('owner refuses STOP with ' + name + ' and reports only a fixed code', async t => {
+    const f = await signedApproach(t)
+    f.send(packet)
+    f.stillMoving()
+    assert.deepEqual(f.refusals(), [{ event: 'signed_stop_refused', reason }])
+  })
+}
+
+test('an already processed signature cannot stop a session on replay at a fresh global index', async t => {
+  const f = await signedApproach(t)
+  f.bot._client.cipher = null
+  f.send({ lead: -10 })
+  f.bot._client.cipher = {}
+  f.send({ lead: -10, globalIndex: 1 })
+  assert.deepEqual(f.verified, [true, true])
+  f.stillMoving()
+  assert.deepEqual(f.refusals().map(r => r.reason), ['TRANSPORT', 'SIGNATURE'])
+})
+
+test('future-dated ordinary signed commands cannot cross the owner boundary', async t => {
+  const f = await signedApproach(t)
+  for (const [index, text] of ['!sara follow', '!sara look', '!sara come', '!sara collect'].entries()) {
+    f.send({ text, index, lead: 20 })
+    f.stillMoving()
+  }
+  assert.deepEqual(f.verified, [false, false, false, false])
+  assert.deepEqual(f.refusals(), [])
 })

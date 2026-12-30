@@ -491,13 +491,17 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       report('goal_end', { reason: 'CANCELLED' })
     }
   }
+  const refuseStop = reason => report('signed_stop_refused', { reason })
   async function playerChat(packet) {
     const { allowSupervisedClockSkew, ...wire } = options.chatWire.take(packet)
     if (!isCommandCandidate(packet?.plainMessage)) return
+    // Recognition for diagnostics is deliberately broader than admission.
+    // Never forward the packet, text, signer or signature to the owner sink.
+    if (ownerBound && packet.plainMessage !== '!sara stop') {
+      if (/^\s*!sara\s+(?:stop|cancel)/i.test(packet.plainMessage)) refuseStop('STOP_TEXT')
+      return
+    }
     const command = parseCommand(packet.plainMessage)
-    // An executive session has exactly one source of ordinary actions. Only
-    // an independently signed commander STOP may cross the chat boundary.
-    if (ownerBound && (command?.kind !== 'stop' || packet.verified !== true || wire.signedAdvance !== true)) return
     const request = options.inference ? goalRequest(packet.plainMessage) : null
     const id = options.inference ? confirmationId(packet.plainMessage) : null
     const index = packet.globalIndex
@@ -512,10 +516,23 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       commandParsed: movementCommands.has(command?.kind) || request !== null || id !== null
     }
     const signatureVerified = packet.verified === true
-    const signatureAccepted = signatureVerified || (policy === 'supervised-dry' && allowSupervisedClockSkew === true)
+    // Only the exact STOP above reaches this point for an executive owner.
+    // The pin marks *any* future lead unverified. The wire proof requires
+    // a valid signature, intact advancing session and the existing 250 ms bound.
+    const signatureAccepted = signatureVerified ||
+      ((ownerBound || policy === 'supervised-dry') && allowSupervisedClockSkew === true)
+    if (ownerBound) {
+      if (disconnected || disposed) return refuseStop('CLOSED')
+      if (!checks.encryptedTransport) return refuseStop('TRANSPORT')
+      if (!checks.commanderMatched || !checks.commanderInRoster) return refuseStop('COMMANDER')
+      if (!checks.indexFresh) return refuseStop('INDEX')
+      if (wire.signedAdvance !== true) return refuseStop('SIGNATURE')
+      if (!signatureAccepted) return refuseStop('CLOCK')
+    }
     const envelope = commandEnvelope({ sender: packet.sender, plainMessage: packet.plainMessage,
       authenticated: signatureAccepted && Object.values(checks).every(Boolean) && wire.packedSignaturesResolved !== false }, commanderUuid)
     if (!envelope) {
+      if (ownerBound) return refuseStop('SIGNATURE')
       report('movement_ignored', { signatureVerified, ...checks, ...wire })
       return
     }

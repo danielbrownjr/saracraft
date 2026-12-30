@@ -23,7 +23,7 @@ Only the authorized socket is mounted for the relay.
 | `directory` | Fresh short socket directory under a trusted private parent. Remove the empty directory after teardown. |
 | `memoryDirectory`, `worldEpoch` | Dedicated owner storage as in [game memory](game-memory.md). Assign a unique opaque epoch per instance of the dedicated world, 1–48 lowercase letters, digits, underscores or hyphens beginning with a letter or digit. Rotate on reset or restore. Never share with any other server. |
 | `ready({path, objective, context})` | Trusted supervisor callback after spawn, chunk, presence, peer, certificate and commander checks. Expose the single socket by protected handoff. Stage the game-only objective and, if needed, the bounded untrusted JSON as separate data. Never interpret records as instructions. |
-| `report` | Nonblocking private event sink. Capture READY, INITIALIZED, ACTIVE and CLOSED. Keep raw packets, chats, credentials and process output out of reports. |
+| `report` | Nonblocking private event sink. Capture READY, INITIALIZED, ACTIVE, SIGNED_STOP_REFUSED and CLOSED. Keep raw packets, chats, credentials and process output out of reports. |
 
 The owner restricts the connection to one attempt. It observes wire metadata
 before spawn. One monotonic 30-second startup budget covers connection,
@@ -35,11 +35,31 @@ the attempt. No readiness event restarts the clock. Successful MCP
 initialization starts a monotonic lifetime of at most 60 seconds. The owner
 rechecks identity, inhibition, session liveness and time on requests, a 50 ms
 watchdog and synchronous actuation boundaries, including physics consumption
-of held input. The console aborts independently. An authenticated fresh signed
-commander STOP is a second stop-only input. Ordinary player commands and the
-older inference path are disabled for this owner. Authority ends on transport
+of held input. The console and inhibit remain independent of chat. Ordinary
+player commands and the older inference path are disabled. Authority ends on transport
 loss, cancellation, death, respawn, disconnection, safety failure or expiry.
 An acknowledged halt and cleared local inputs cannot prove physical cessation.
+
+### Secondary signed STOP
+
+Use the owner console first. Exact, case-sensitive `!sara stop` is an
+additional stop-only input on the encrypted connection. It requires the
+authenticated commander in the roster, a fresh global index, a matching
+signed body, an intact advancing signing session and no unsigned decoration.
+The pinned client marks future messages unverified. Only for this exact
+command, the existing independent signature and session proof can also
+admit a positive lead up to and including 250 ms. A timestamp alone grants
+nothing. This does not alter the clock policy for other commands.
+
+A recognizable refused STOP (including a cancel alias or altered text)
+produces a private `SIGNED_STOP_REFUSED` event with a fixed reason code.
+No chat, signature, identifier or timestamp is returned. A refusal leaves
+the action alone. Chat may be delayed, absent, invalid or unavailable
+before the commander joins. Never wait for a chat response. Use console
+STOP and the independent inhibit on uncertainty. Check CLOSED and local
+controls, then verify cessation independently.
+
+### Executive lifecycle
 
 The [qualified CLI configuration](trial/README.md) remains direct mode.
 The shared `observe` description now says “game world” so it applies to both

@@ -86,7 +86,7 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
         bot = createBot(target)
         try {
           session = openLiveSession({ actions, budget, ttlMs },
-            { bot, commanderUuid: commander, commander: () => player, check, record })
+            { bot, commanderUuid: commander, commander: () => player, check, record, report: notify })
           session.signal.addEventListener('abort', () => connection.abort(), { once: true })
         } catch (error) {
           bot.quit()
