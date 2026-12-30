@@ -11,31 +11,41 @@ const commands = Object.freeze({
 })
 const rejected = reason => ({ state: 'REJECTED', reason })
 
-// Owner side only. An explicit ordered grant is bound to ONE private channel.
+// Owner side only. An explicit grant is bound to ONE private channel.
 // No bearer string, identity, approval, target or deadline comes from the agent.
-export function openSimulation({ actions, ttlMs }) {
+export function openSimulation({ actions, budget, ttlMs, scenario = 'present' } = {}) {
   if (!Array.isArray(actions) || actions.length > 3 ||
+      !Number.isSafeInteger(budget) || budget < 0 || budget > 3 ||
+      !['present', 'absent', 'interrupt'].includes(scenario) ||
       !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 60_000) {
     throw new RangeError('Invalid simulation grant')
   }
-  const steps = [...actions]
-  for (const [index, name] of steps.entries()) {
-    if (typeof name !== 'string' || !Object.hasOwn(commands, name) ||
-        (commands[name] === 'follow' && index !== steps.length - 1)) {
-      throw new RangeError('Invalid simulation action')
-    }
+  const allowed = new Set(actions)
+  // Continuous follow is retained only for a separate interruption regression.
+  if (allowed.size !== actions.length || (allowed.has('follow_commander') && allowed.size !== 1) ||
+      [...allowed].some(name => typeof name !== 'string' || !Object.hasOwn(commands, name))) {
+    throw new RangeError('Invalid simulation action')
   }
 
-  let dispatch
-  const world = syntheticWorld(() => !revoked(), fn => { dispatch = fn })
+  const lifetime = new AbortController()
+  let dispatch, protocolVersion, expires, timer, closed, stopping
+  let remaining = budget, busy = false
+  const world = syntheticWorld(() => expires !== undefined && !revoked(), fn => { dispatch = fn },
+    { scenario, signal: lifetime.signal })
   const { bot, telemetry, movements } = world
   const halt = enableMovement(bot, SIMULATION_TARGET, () => {}, { telemetry, movements })
   if (!dispatch || !halt.controller) throw new Error('Simulation unavailable')
-  const expires = performance.now() + ttlMs
-  const lifetime = new AbortController()
-  let closed, stopping, busy = false
-  const timer = setTimeout(() => close('EXPIRED'), ttlMs)
   for (const event of ['death', 'respawn', 'end']) bot.once(event, () => close('DISCONNECTED'))
+
+  // Startup is bounded by the owner. Negotiation starts a single, nonrenewable
+  // authority period. Delaying notifications/initialized cannot extend it.
+  function onInitialize(version) {
+    if (closed || expires !== undefined) return false
+    protocolVersion = version
+    expires = performance.now() + ttlMs
+    timer = setTimeout(() => close('EXPIRED'), ttlMs)
+    return true
+  }
 
   // Revoke synchronously, even while an agent response or action is pending.
   // The operator owns this path independently of the MCP connection.
@@ -50,11 +60,11 @@ export function openSimulation({ actions, ttlMs }) {
     })).finally(() => halt.dispose()).catch(() => ({
       state: 'FAILED', haltState: 'failed', executionSettled: false, movementStopped: false
     }))
-    lifetime.abort()
+    lifetime.abort(reason)
     return stopping
   }
   function revoked() {
-    if (!closed && performance.now() >= expires) close('EXPIRED')
+    if (!closed && expires !== undefined && performance.now() >= expires) close('EXPIRED')
     return closed
   }
 
@@ -86,15 +96,17 @@ export function openSimulation({ actions, ttlMs }) {
         return rejected(closed)
       }
       if (name === 'observe') return { state: 'OBSERVED', observation: before }
-      if (name === 'status') return { state: 'OBSERVED', health: before.health, remaining: steps.length }
-      if (steps[0] !== name) return rejected('OUT_OF_SCOPE')
+      if (name === 'status') return { state: 'OBSERVED', health: before.health, allowedActions: [...allowed], remaining }
+      if (!allowed.has(name)) return rejected('OUT_OF_SCOPE')
+      if (!remaining) return rejected('BUDGET_EXHAUSTED')
       const verdict = assessNavigation(telemetry.readState(bot.entity.position))
       if (!verdict.safe) {
         await close(verdict.reason)
         return rejected(closed)
       }
       if (revoked()) return rejected(closed)
-      steps.shift()
+      // Consume synchronously, before the controller can start an effect.
+      remaining--
       const task = dispatch(commands[name])
       if (!task.accepted) {
         await close(task.reason)
@@ -102,6 +114,9 @@ export function openSimulation({ actions, ttlMs }) {
       }
       const result = await task.completion
       if (revoked()) return { state: 'CANCELLED', reason: closed, movementStopped: false }
+      if (name === 'collect_nearest_drop' && result.state === 'FAILED' && result.reason === 'NO_DROPPED_ITEM') {
+        return { state: 'FAILED', reason: result.reason, recoverable: true }
+      }
       if (result.state !== 'COMPLETED') {
         await close(result.reason)
         return { state: result.state, reason: result.reason, movementStopped: false }
@@ -122,8 +137,12 @@ export function openSimulation({ actions, ttlMs }) {
   }
 
   return {
-    exchange: createMcpServer(invoke),
+    exchange: createMcpServer(invoke, { onInitialize, onCancel: () => close('CANCELLED'),
+      includeFollow: allowed.has('follow_commander') }),
+    get initialized() { return expires !== undefined },
+    get protocolVersion() { return protocolVersion },
     stop: () => close('STOP'), revoke: () => close('REVOKED'),
+    disconnect: () => close('DISCONNECTED'),
     inhibit: () => close('INHIBITED'), signal: lifetime.signal,
     // Driver-side test controls. Only exchange crosses the agent boundary.
     world, events: () => halt.controller.events

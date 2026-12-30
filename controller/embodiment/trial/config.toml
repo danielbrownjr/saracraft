@@ -1,0 +1,76 @@
+# For a fresh, isolated CODEX_HOME only. No secrets or environment forwarding.
+forced_login_method = "chatgpt"
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+project_doc_max_bytes = 0
+check_for_update_on_startup = false
+
+[history]
+persistence = "none"
+
+[analytics]
+enabled = false
+
+[features]
+shell_tool = false
+shell_snapshot = false
+unified_exec = false
+unified_exec_tty = false
+incremental_exec_tools = false
+sleep_tool = false
+code_mode = false
+code_mode_host = false
+config_tools = false
+view_image = false
+image_generation = false
+browser_use = false
+browser_use_external = false
+browser_use_full_cdp_access = false
+in_app_browser = false
+in_app_local_automation = false
+computer_use = false
+apps = false
+plugins = false
+plugin_sharing = false
+remote_plugin = false
+tool_suggest = false
+hooks = false
+goals = false
+multi_agent = false
+multi_agent_v2 = false
+memories = false
+external_agent_memory_import = false
+skill_mcp_dependency_install = false
+skip_host_skill_discovery = true
+mcp_2026_07_28 = false
+mcp_connection_sharing = false
+daemon_auto_start = false
+daemon_updates = false
+mcp_lazy_stdio_startup = false
+
+[apps._default]
+enabled = false
+
+[skills]
+include_instructions = false
+
+[skills.bundled]
+enabled = false
+
+[memories]
+generate_memories = false
+use_memories = false
+
+[mcp_servers.saracraft]
+command = "/usr/bin/node"
+args = ["/opt/game/relay.mjs", "/run/game/mcp.sock"]
+cwd = "/work"
+required = true
+startup_timeout_sec = 8
+tool_timeout_sec = 12
+default_tools_approval_mode = "approve"
+enabled_tools = [
+  "observe", "status", "stop", "look_at_commander",
+  "come_to_commander", "collect_nearest_drop",
+]

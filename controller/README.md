@@ -2,7 +2,7 @@
 
 The controller remains dependency-free and accepts deterministic authenticated command envelopes. The separate `connection/` adapter uses pinned Mineflayer/pathfinder dependencies and integrates the reviewed `navigation/` safety monitor.
 
-The [SC-EMB01 offline demo](embodiment/README.md) exercises a private MCP channel with a scripted client and a synthetic world. Its expiring grant is isolated from player chat.
+The [offline gameplay loop](embodiment/README.md) connects a single MCP stdio client to an owner-controlled synthetic world. Its expiring action budget and independent STOP are isolated from player chat.
 
 Commands: `!sara follow`, `!sara come-here` (also `come here` and `come`), `!sara stop` (also `cancel`), `!sara return`, and `!sara gather <oak_log|spruce_log|birch_log> <1..32>`. The movement chat adapter admits only follow, come-here and STOP; gather/return remain unavailable there.
 
