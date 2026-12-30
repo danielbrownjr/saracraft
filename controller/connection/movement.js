@@ -1,6 +1,7 @@
 import { normalizeTrustedChat } from '../src/bridge.js'
 import { parseCommand } from '../src/commands.js'
 import { SaraController } from '../src/controller.js'
+import { takeSimulationBinding } from './synthetic-world.js'
 import { assessNavigation, NavigationSafetyMonitor } from '../navigation/safety.js'
 import pathfinder from 'mineflayer-pathfinder'
 import { createTelemetry, isWater } from './telemetry.js'
@@ -282,7 +283,8 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       })()
     })
   }
-  const controller = new SaraController({ commanderUuid, ...(options.controllerOptions ?? {}), adapter: {
+  const controller = new SaraController({ commanderUuid, limits: options.controllerOptions?.limits,
+    bindSimulation: takeSimulationBinding(bot), adapter: {
     follow: (uuid, opts) => move(uuid, opts, true), comeHere: (uuid, opts) => move(uuid, opts, false),
     status: async (uuid, { signal }) => {
       if (signal.aborted || disconnected || disposed) return { verified: false, reason: 'CANCELLED' }
