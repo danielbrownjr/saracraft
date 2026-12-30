@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import mineflayer from 'mineflayer'
 import prismarineAuth from 'prismarine-auth'
 // Import movement dynamically only in --walk. --observe cannot load pathfinder.
+import { profileAuth } from './verified-client.js'
 import { runtimeOptions } from './runtime-config.js'
 import { privateDeviceCode } from './device-authorization.js'
 import { observationTiming } from './observation-policy.js'
@@ -85,23 +86,7 @@ async function main({ walk, observe, commanderUuid, policy = 'strict' }) {
       physicsEnabled: walk || observe,
       disableChatSigning: !walk,
       hideErrors: true,
-      auth(client, options) {
-        const profile = verifiedProfile(credentials)
-        const session = { accessToken: credentials.token, selectedProfile: profile, availableProfile: [profile] }
-        options.haveCredentials = true
-        options.accessToken = credentials.token
-        if (walk) Object.assign(client, credentials.certificates)
-        client.session = session
-        client.username = profile.name
-        queueMicrotask(() => {
-          try {
-            client.emit('session', session)
-            options.connect(client)
-          } catch (error) {
-            client.emit('error', error)
-          }
-        })
-      }
+      auth: profileAuth(credentials, walk)
       })
       if (walk || observe) {
         try {

@@ -194,3 +194,30 @@ test('extended session is bounded and only explicitly supervised stay permits it
   const ac=new AbortController();ac.abort()
   assert.equal(await verifyConnection({config:target,stay:true,supervised:true,sessionMs:1500000,signal:ac.signal,report(){},createBot(){assert.fail('already aborted')}}),false)
 })
+
+test('attended factory rejects missing profile, missing chat certificate and alternate targets before creation', async () => {
+  const { signedBotFactory } = await import('./verified-client.js')
+  const profile = { name: identity.name, id: identity.uuid.replaceAll('-', '') }
+  assert.throws(() => signedBotFactory({}), /profile mismatch/)
+  assert.throws(() => signedBotFactory({ profile, token: 'mock' }), /certificate/)
+  const factory = signedBotFactory({ profile, token: 'mock', certificates: { profileKeys: {} } })
+  assert.throws(() => factory({ ...target, host: 'unrelated.invalid' }), /Invalid attended/)
+})
+
+test('shared client binding applies only the verified profile and requested signing keys', async () => {
+  const { profileAuth } = await import('./verified-client.js')
+  const profile = { name: identity.name, id: identity.uuid.replaceAll('-', '') }
+  for (const signed of [true, false]) {
+    const client = new EventEmitter()
+    const events = []
+    client.on('session', () => events.push('session'))
+    const options = { connect: () => events.push('connect') }
+    const keys = {}
+    profileAuth({ profile, token: 'mock', certificates: { profileKeys: keys } }, signed)(client, options)
+    await Promise.resolve()
+    assert.deepEqual(events, ['session', 'connect'])
+    assert.equal(client.session.selectedProfile, profile)
+    assert.equal(client.profileKeys, signed ? keys : undefined)
+    assert.equal(options.haveCredentials, true)
+  }
+})
