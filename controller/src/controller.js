@@ -1,5 +1,8 @@
 import { parseCommand, validateEnvelope, UUID_RE } from './commands.js';
 
+// A fixture target, never a source of authority or a player identity.
+export const SIMULATION_TARGET = '00000000-0000-0000-0000-000000000000';
+
 const LIMITS = Object.freeze({ followMs: 60_000, comeHereMs: 30_000, gatherMs: 90_000, returnMs: 30_000,
   statusMs: 2_000, lookMs: 5_000, collectMs: 20_000, haltMs: 1_000, stopWaitMs: 5_000 });
 
@@ -35,7 +38,7 @@ export class SaraController {
   #blocked = false;
   #idleStop = null;
 
-  constructor({ adapter, commanderUuid, limits = {} }) {
+  constructor({ adapter, commanderUuid, limits = {}, bindSimulation }) {
     if (!adapter || !['follow', 'gather', 'returnHome', 'halt'].every(k => typeof adapter[k] === 'function')) {
       throw new Error('adapter requires follow, gather, returnHome, halt functions');
     }
@@ -49,6 +52,18 @@ export class SaraController {
     this.#adapter = adapter;
     this.#commander = commanderUuid.toLowerCase();
     this.#limits = { ...LIMITS, ...limits };
+    // Constructor-only wiring for a separate synthetic controller. No existing
+    // controller can be attached and the live connection supplies no binding.
+    if (bindSimulation !== undefined) {
+      if (commanderUuid !== SIMULATION_TARGET) throw new Error('Simulation requires a fixture target');
+      this.#commander = null;
+      bindSimulation(kind => {
+        if (!['look', 'comeHere', 'follow', 'collect'].includes(kind)) {
+          return { accepted: false, reason: 'UNKNOWN_COMMAND' };
+        }
+        return this.#dispatch({ kind });
+      });
+    }
   }
 
   get events() { return this.#events.map(event => ({ ...event })); }
@@ -96,9 +111,13 @@ export class SaraController {
   }
 
   async handle(envelope) {
-    if (!validateEnvelope(envelope, this.#commander)) return { accepted: false, reason: 'UNAUTHORIZED' };
+    if (!this.#commander || !validateEnvelope(envelope, this.#commander)) return { accepted: false, reason: 'UNAUTHORIZED' };
     const command = parseCommand(envelope.text);
     if (!command) return { accepted: false, reason: 'UNKNOWN_COMMAND' };
+    return this.#dispatch(command);
+  }
+
+  #dispatch(command) {
     if (command.kind === 'stop') return this.stop();
     if (this.#blocked) return { accepted: false, reason: 'HALT_UNCONFIRMED' };
     if (this.#active || this.#idleStop) return { accepted: false, reason: 'BUSY' };
