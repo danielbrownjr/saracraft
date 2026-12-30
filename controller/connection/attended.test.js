@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, existsSync, rmSync } from 'node:fs'
+import { mkdtempSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -117,6 +117,7 @@ test('a real relay drives verified adapter outcomes, independent of untrusted me
   assert.equal((await client.call('stop')).state, 'HALT_ACKNOWLEDGED')
   const receipt = await client.done
   assert.ok(receipt.transportClosed && receipt.controlsCleared && !receipt.movementStopped)
+  assert.equal(receipt.storage, 'SAVED')
   assert.equal(f.state.launches, 1)
   const later = f.memory('later')
   const rows = later.context().records
@@ -371,4 +372,55 @@ test('R2 private refusal preserves the active approach and a signed skewed STOP 
   assert.ok(receipt.controlsCleared && receipt.transportClosed && !receipt.movementStopped)
   assert.deepEqual(f.state.events.map(e => e.event), ['READY', 'INITIALIZED', 'ACTIVE', 'SIGNED_STOP_REFUSED', 'CLOSED'])
   t.diagnostic(JSON.stringify(f.state.events))
+})
+
+function seedMemory(f) {
+  const store = f.memory()
+  store.append({ type: 'summary', text: 'Previously seen oak.' })
+  store.close()
+  const path = join(f.options.memoryDirectory, 'world-dedicated-fixture.json')
+  return { path, pending: path + '.pending', snapshot: readFileSync(path) }
+}
+
+test('R3 a stale claim blocks bot creation, socket exposure and effects', deadline, async t => {
+  const f = setup(t)
+  const { path, pending, snapshot } = seedMemory(f)
+  writeFileSync(pending, 'interrupted', { mode: 0o600 })
+  await assert.rejects(runAttended({ ...f.options, ready: () => f.owner.abort() }), /Pending game memory claim/)
+  assert.equal(f.state.launches, 0)
+  assert.deepEqual(f.state.events, [])
+  assert.equal(existsSync(f.options.directory), false)
+  assert.deepEqual(readFileSync(path), snapshot)
+  assert.equal(readFileSync(pending, 'utf8'), 'interrupted')
+})
+
+test('R3 a competing post-halt claim preserves the receipt, previous snapshot and closed authority', deadline, async t => {
+  const f = setup(t)
+  const { path, pending, snapshot } = seedMemory(f)
+  f.options.report = event => {
+    f.state.events.push(event)
+    if (event.event === 'CLOSED') writeFileSync(pending, 'another writer', { flag: 'wx', mode: 0o600 })
+  }
+  const client = await f.start()
+  assert.equal((await client.call(collect)).state, 'COMPLETED')
+  f.owner.abort()
+  const receipt = await client.done
+  assert.equal(receipt.state, 'HALT_ACKNOWLEDGED')
+  assert.equal(receipt.storage, 'FAILED')
+  assert.equal(receipt.memoryRecords, 0)
+  assert.ok(receipt.transportClosed && receipt.controlsCleared && receipt.executionSettled)
+  assert.equal(receipt.movementStopped, false)
+  assert.deepEqual(receipt.outcomes, [{ kind: 'collect', state: 'COMPLETED', reason: '' }])
+  assert.deepEqual(readFileSync(path), snapshot)
+  assert.equal(readFileSync(pending, 'utf8'), 'another writer')
+  assert.throws(() => f.memory(), /Pending game memory claim/)
+  renameSync(pending, pending + '.quarantine')
+  const recovered = f.memory('recovered')
+  assert.equal(recovered.context().records[0].text, 'Previously seen oak.')
+  recovered.close()
+  f.bot.setControlState('forward', true)
+  assert.equal(f.bot.controlState.forward, false)
+  assert.equal(existsSync(client.stage.path), false)
+  assert.equal(f.state.launches, 1)
+  t.diagnostic(JSON.stringify(receipt))
 })

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -177,15 +177,42 @@ test('interrupted write preserves last commit and prevents replacing an in-fligh
   const { path, open } = setup(t)
   const h = open()
   h.append(action)
+  const committed = readFileSync(path)
   const pending = path + '.pending'
   writeFileSync(pending, '{"version":', { mode: 0o600 })
   assert.throws(() => h.append(summary), { code: 'EEXIST' })
+  assert.equal(h.context().records[0].type, 'action')
+  h.close()
+  assert.throws(() => open(), /Pending game memory claim/)
   assert.equal(readFileSync(pending, 'utf8'), '{"version":')
-  assert.equal(open().context().records[0].type, 'action')
+  assert.deepEqual(readFileSync(path), committed)
   renameSync(pending, pending + '.quarantine')
-  h.append(summary)
-  assert.deepEqual(h.context().records.map(r => r.type), ['summary', 'action'])
+  const recovered = open()
+  assert.equal(recovered.context().records[0].type, 'action')
+  recovered.append(summary)
+  assert.deepEqual(recovered.context().records.map(r => r.type), ['summary', 'action'])
 })
+
+for (const kind of ['file', 'directory', 'symlink', 'dangling symlink', 'hard link']) {
+  test('refuse an existing pending ' + kind + ' before the first snapshot and leave it intact', t => {
+    const { root, directory, path, open } = setup(t)
+    mkdirSync(directory, { mode: 0o700 })
+    const pending = path + '.pending'
+    const outside = join(root, 'outside')
+    writeFileSync(outside, 'untouched', { mode: 0o600 })
+    if (kind === 'file') writeFileSync(pending, '', { mode: 0o600 })
+    if (kind === 'directory') mkdirSync(pending, { mode: 0o700 })
+    if (kind === 'symlink') symlinkSync(outside, pending)
+    if (kind === 'dangling symlink') symlinkSync(path, pending)
+    if (kind === 'hard link') linkSync(outside, pending)
+    const claim = lstatSync(pending)
+    assert.throws(() => open(), /Pending game memory claim/)
+    assert.equal(lstatSync(pending).ino, claim.ino)
+    assert.equal(readFileSync(outside, 'utf8'), 'untouched')
+    assert.equal(existsSync(path), false)
+    assert.deepEqual(open({ worldId: 'synthetic-b' }).context().records, [])
+  })
+}
 
 test('deny unsafe directories, symlinks, non-private files, hard links and traversal', t => {
   const { directory, path, root, open } = setup(t)

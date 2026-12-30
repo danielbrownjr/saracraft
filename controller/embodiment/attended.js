@@ -54,7 +54,7 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
   const connection = new AbortController()
   const startupDeadline = performance.now() + 30_000
   let transportClosed = false
-  let bot, session, serving, player, self, signingSession, signingId
+  let bot, session, serving, player, self, signingSession, signingId, result
   const stop = () => { void session?.stop(); connection.abort() }
   const lost = () => { void session?.disconnect(); connection.abort() }
   const notify = event => {
@@ -128,12 +128,24 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
     const receipt = await serving
     if (!session) throw new Error('Connection unavailable')
     const halt = await session.disconnect()
-    for (const { value, at } of records) memory.append(value, at)
-    return { ...receipt, ...halt, reason: session.signal.reason, memoryRecords: records.length,
-      transportClosed }
+    result = { ...receipt, ...halt, reason: session.signal.reason, memoryRecords: 0,
+      storage: records.length ? 'SAVED' : 'EMPTY', transportClosed }
+    // Storage is independent of the completed halt. Count only confirmed commits.
+    try {
+      for (const { value, at } of records) {
+        memory.append(value, at)
+        result.memoryRecords++
+      }
+    } catch { result.storage = 'FAILED' }
+    return result
   } finally {
     ownerSignal.removeEventListener('abort', stop)
     executiveSignal.removeEventListener('abort', lost)
-    try { await session?.revoke() } finally { memory.close() }
+    try { await session?.revoke() } finally {
+      try { memory.close() } catch (error) {
+        if (!result) throw error
+        result.storage = 'FAILED'
+      }
+    }
   }
 }

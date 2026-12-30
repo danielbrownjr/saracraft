@@ -1,7 +1,7 @@
 // Private Linux owner storage. No MCP methods, grants or controller callbacks.
 // Capture the timestamp at observation time and flush only after revocation.
 import {
-  closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readSync,
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync,
   realpathSync, renameSync, unlinkSync, writeFileSync
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -137,6 +137,11 @@ export function openGameMemory({ directory, worldId, sessionId, now = Date.now }
   try {
     const stat = fstatSync(fd)
     check(stat.uid === process.getuid() && (stat.mode & 0o7777) === 0o700)
+    // Reject every existing claim, including dangling links. Keep O_EXCL
+    // at commit for claims that arrive after this startup check.
+    if (lstatSync(path + '.pending', { throwIfNoEntry: false })) {
+      throw new Error('Pending game memory claim requires recovery')
+    }
     load(path, worldId)
   } catch (error) {
     closeSync(fd)

@@ -60,9 +60,12 @@ evicts oldest entries beyond 64 records or 128 KiB total. Each record is
 limited to 8192 bytes. An exclusive `.pending` sibling holds a new snapshot
 until file sync and atomic rename, followed by directory sync.
 
-- An interrupted write may leave `.pending`. Readers use the last committed
-  file. Writes fail until the owner stops all writers, checks the committed
-  file and moves the leftover sibling into private quarantine.
+- Any existing `.pending` entry, including a dangling link, blocks opening
+  that world's store before connection. If a claim appears after opening,
+  the exclusive write fails and the previous snapshot stays intact.
+  Stop all writers and inspect the claim and committed snapshot privately.
+  Only the owner may quarantine a confirmed leftover. Never follow a link
+  or treat recovery as permission to reconnect or restore a grant.
 - If a committed file is malformed, foreign or unsafe, reads and writes fail.
   Preserve it privately. With writers stopped, restore a verified same-world
   backup or explicitly start empty. Never promote a partial file. Reopen and

@@ -71,8 +71,14 @@ thread, automatic restart, threaded resumption and unattended play are
 unqualified. No model process is launched here.
 
 The owner records the objective, bounded observations and controller results
-in memory and flushes to disk only after halt. A storage failure requires
-operator attention. Any separately retained model summary must pass the
+in memory and flushes to disk only after halt. A pending claim blocks
+startup before bot creation. Follow the [private recovery steps](game-memory.md)
+with all writers stopped. Never auto-delete or retry. The halt receipt
+reports `storage` as `EMPTY` for no records, `SAVED` for a completed flush
+or `FAILED` for a write or close failure. `memoryRecords` counts confirmed
+appends only. On failure, inspect the last committed snapshot privately
+before another attempt. A partial flush can leave earlier records committed.
+Any separately retained model summary must pass the
 game-only schema and stay labeled as a claim. Never restore authority or
 treat a record as a fresh observation. Keep the directory outside both the
 release and the executive.
