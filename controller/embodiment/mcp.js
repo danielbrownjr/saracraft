@@ -55,9 +55,10 @@ export function createMcpServer(invoke, { onInitialize, onCancel, includeFollow 
     const params = parameters(raw)
     if (id === undefined) {
       if (phase === 'negotiated' && method === 'notifications/initialized' && shape(params)) phase = 'ready'
-      if (method === 'notifications/cancelled' && (shape(params, 'requestId') ||
-          (shape(params, 'requestId', 'reason') && typeof params.reason === 'string')) &&
-          pending.delete(params.requestId)) {
+      // Only the exact pending ID matters for revocation. A malformed reason
+      // or metadata must never keep a matching action alive.
+      if (method === 'notifications/cancelled' && record(raw) && Object.hasOwn(raw, 'requestId') &&
+          pending.delete(raw.requestId)) {
         // Revoke before another frame can enter. Do not return a late response
         // to a cancelled call or forward an untrusted reason to the controller.
         await onCancel?.()

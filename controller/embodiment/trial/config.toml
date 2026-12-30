@@ -1,10 +1,21 @@
 # For a fresh, isolated CODEX_HOME only. No secrets or environment forwarding.
+model = "gpt-5.5"
+model_catalog_json = "/opt/game/catalog.json"
 forced_login_method = "chatgpt"
 approval_policy = "never"
 sandbox_mode = "read-only"
 web_search = "disabled"
 project_doc_max_bytes = 0
 check_for_update_on_startup = false
+
+[agents]
+enabled = false
+
+[tools.update_plan]
+enabled = false
+
+[tools.experimental_request_user_input]
+enabled = false
 
 [history]
 persistence = "none"
