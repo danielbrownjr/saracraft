@@ -16,7 +16,7 @@ const options = { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], time
 const run = (...args) => execFileSync(cli, args, options)
 const marker = 'offline-inventory-ended'
 // Pin the full wire definitions too, including model-visible descriptions.
-const toolsHash = '7a62729f08d3b305c91d9f062ac3fe238466eeb29b9043719312399eabfa879b'
+const toolsHash = 'ee1c715088cb4278ffc606abb0d0f2bb440944ac49af5853eed1cb26774e2541'
 
 async function firstRequest(instructions) {
   let requests = 0, result, invalid = false

@@ -2,7 +2,7 @@
 export const MAX_FRAME_BYTES = 8192
 const versions = ['2025-11-25', '2025-06-18']
 const catalogue = [
-  ['observe', 'Read a bounded snapshot of the synthetic world.'],
+  ['observe', 'Read a bounded snapshot of the game world.'],
   ['status', 'Read current health, allowed effects and remaining effect budget.'],
   ['look_at_commander', 'Look at the commander within 32 blocks.'],
   ['come_to_commander', 'Approach the commander within 32 blocks.'],
@@ -83,7 +83,7 @@ export function createMcpServer(invoke, { onInitialize, onCancel, includeFollow 
       if (onInitialize?.(protocolVersion) === false) return error(id, -32002, 'Session unavailable')
       phase = 'negotiated'
       return success({ protocolVersion, capabilities: { tools: {} },
-        serverInfo: { name: 'saracraft-offline', version: '1.0.0' } })
+        serverInfo: { name: 'saracraft', version: '1.0.0' } })
     }
     if (method === 'ping') return shape(params) ? success({}) : badParams()
     if (method !== 'tools/list' && method !== 'tools/call') return error(id, -32601, 'Method not found')

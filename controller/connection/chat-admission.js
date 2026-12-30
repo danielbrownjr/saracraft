@@ -39,20 +39,62 @@ const isSignature = value => Buffer.isBuffer(value) && value.length === signatur
 
 export const isCommandCandidate = text => typeof text === 'string' && /^\s*!sara(?:\s|$)/i.test(text)
 
+// minecraft-protocol 1.68.0 signs the oldest-first acknowledged subset but
+// computes its checksum with for...of over physical array slots. Keep the
+// pin's signer, count and bitset. Adjust only this connection's 20-slot ring.
+function alignAcknowledgements(client, resolve) {
+  const ring = client._lastSeenMessages
+  if (client.version !== '1.21.11' || !Array.isArray(ring) || ring.capacity !== 20) return
+  const push = ring.push
+  let last = ring[(ring.offset + 19) % 20]?.signature
+  ring.push = function (signature) {
+    // Vanilla tracker and validator both suppress consecutive duplicates.
+    if (!isSignature(signature) || last?.equals(signature)) return false
+    last = signature
+    return push.call(this, signature)
+  }
+  ring[Symbol.iterator] = function * () {
+    for (let i = 0; i < this.capacity; i++) {
+      const entry = this[(this.offset + i) % this.capacity]
+      if (entry) yield entry
+    }
+  }
+
+  // The pin's hide handler replaces the array via map, losing both counters.
+  // Run after it and preserve the original ring. Clear just the still-pending
+  // matching slot, leaving a hole in the bitset without advancing the window.
+  function hide(packet) {
+    client._lastSeenMessages = ring
+    const signature = resolve(packet)
+    if (!signature) return
+    const slot = ring.findIndex(entry => entry?.pending && signature.equals(entry.signature))
+    if (slot >= 0) delete ring[slot]
+  }
+  client.on('hide_message', hide)
+  return () => {
+    client.removeListener('hide_message', hide)
+    delete ring.push
+    delete ring[Symbol.iterator]
+  }
+}
+
 export function observeChatWire(client) {
   const cache = Array(cacheSize).fill(null)
   let synchronized = true
   let observed
+  let releaseAcknowledgements
+
+  function resolve(entry) {
+    if (entry.id === 0) return isSignature(entry.signature) ? entry.signature : null
+    if (!synchronized || !Number.isInteger(entry.id) || entry.id < 1 || entry.id > cacheSize) return null
+    return cache[entry.id - 1]
+  }
 
   function unpack(packet) {
     if (!synchronized || !Array.isArray(packet.previousMessages) ||
         packet.previousMessages.length > 20 ||
         (packet.signature != null && !isSignature(packet.signature))) return false
-    const previous = packet.previousMessages.map(entry => {
-      if (entry.id === 0) return isSignature(entry.signature) ? entry.signature : null
-      if (!Number.isInteger(entry.id) || entry.id < 1 || entry.id > cacheSize) return null
-      return cache[entry.id - 1]
-    })
+    const previous = packet.previousMessages.map(resolve)
     if (previous.includes(null)) return false
 
     // Mirror MessageSignatureCache.push: last-seen entries then current,
@@ -70,6 +112,8 @@ export function observeChatWire(client) {
   }
 
   function receive(packet) {
+    // The chat plugin loads after createBot. Attach before its first push.
+    releaseAcknowledgements ??= alignAcknowledgements(client, resolve)
     observed = undefined
     const packedReferences = Array.isArray(packet.previousMessages) &&
       packet.previousMessages.some(entry => entry.id > 0)
@@ -88,7 +132,7 @@ export function observeChatWire(client) {
     const before = BigInt(Date.now())
     const age = before - timestamp
     observed = {
-      sender: packet.senderUuid, index: packet.globalIndex, timestamp,
+      sender: packet.senderUuid, index: packet.globalIndex, text: packet.plainMessage, timestamp,
       session, messageIndex: packet.index, signature: packet.signature,
       advancesSession: Boolean(session?.hasChainIntegrity === true &&
         (!session.lastSignature || packet.index > session.sessionIndex)),
@@ -117,20 +161,27 @@ export function observeChatWire(client) {
       const current = observed
       observed = undefined
       if (!current || current.sender !== packet?.sender || current.index !== packet?.globalIndex) return {}
+      // Adapt the exact decoded text and session checks from the R6 preview
+      // path. A mismatched projection cannot inherit signed-wire evidence.
+      if (current.text !== packet.plainMessage) return { packedSignaturesResolved: false }
       const signedDeltaAfterMs = boundedDelta(current.timestamp, BigInt(Date.now()))
       const { signedDeltaBeforeMs, signatureValidWithoutTime, unsignedDecoration } = current.flags
       const session = client._players?.[current.sender]
       // The pinned handler verifies the chain before applying its timestamp window.
       // Require that handler to have accepted this exact signature into the same session.
-      const allowSupervisedClockSkew = packet.verified === false && signatureValidWithoutTime &&
-        !unsignedDecoration && signedDeltaBeforeMs > 0 && signedDeltaBeforeMs <= supervisedFutureLimitMs &&
-        signedDeltaAfterMs >= 0 && signedDeltaAfterMs <= signedDeltaBeforeMs &&
-        current.advancesSession && session === current.session && session.hasChainIntegrity === true &&
-        session.sessionIndex === current.messageIndex && session.lastSignature?.equals(current.signature) === true
-      return { ...current.flags, signedDeltaAfterMs, allowSupervisedClockSkew }
+      const advanced = current.advancesSession && session === current.session &&
+        session?.hasChainIntegrity === true && session.sessionIndex === current.messageIndex &&
+        session.lastSignature?.equals(current.signature) === true
+      const signedAdvance = signatureValidWithoutTime && advanced && !unsignedDecoration
+      const allowSupervisedClockSkew = packet.verified === false && signedAdvance &&
+        signedDeltaBeforeMs > 0 && signedDeltaBeforeMs <= supervisedFutureLimitMs &&
+        signedDeltaAfterMs >= 0 && signedDeltaAfterMs <= signedDeltaBeforeMs
+      return { ...current.flags, signedDeltaAfterMs, signedAdvance, allowSupervisedClockSkew }
     },
     dispose() {
       client.removeListener('player_chat', receive)
+      releaseAcknowledgements?.()
+      releaseAcknowledgements = undefined
       observed = undefined
       cache.fill(null)
     }

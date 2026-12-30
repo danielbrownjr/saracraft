@@ -12,7 +12,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve))
 
 // Actual installed pathfinder, block registry and physics against a finite local
 // world fixture. This never constructs a Mineflayer client or opens a socket.
-function fixture({ policy = 'strict' } = {}) {
+function fixture({ policy = 'strict', authority } = {}) {
   const bot = new EventEmitter()
   bot.version = '1.21.11'
   bot.registry = minecraftData(bot.version)
@@ -50,7 +50,8 @@ function fixture({ policy = 'strict' } = {}) {
   bot.physics = physicsPackage.Physics(bot.registry, { getBlock: p => bot.blockAt(p) })
   bot.loadPlugin = plugin => plugin(bot)
   const reports = []
-  const halt = enableMovement(bot, commander, (event, details) => reports.push({ event, ...details }), { policy, now: () => 10000, searchTimeoutMs: 10_000, searchTickTimeoutMs: 1_000 })
+  const halt = enableMovement(bot, commander, (event, details) => reports.push({ event, ...details }), {
+    policy, ...(authority && { authority }), now: () => 10000, searchTimeoutMs: 10_000, searchTickTimeoutMs: 1_000 })
   const airKey = bot.registry.entitiesByName.player.metadataKeys.indexOf('air_supply')
   if (policy === 'strict') bot._client.emit('entity_metadata', { entityId: 1, metadata: [{ key: airKey, value: 300 }] })
   return { bot, halt, controls, reports, target, water: () => { water = true } }
@@ -135,4 +136,72 @@ test('supervised dry follow, verified commander STOP, come and follow again with
     assert.deepEqual(f.reports.filter(row => row.event === 'movement_command' && row.accepted)
       .map(row => row.kind), ['follow', 'stop', 'comeHere', 'follow'])
   } finally { f.halt(); f.halt.dispose() }
+})
+
+test('pinned pathfinder resumes approach after a block update with no unsafe movement during replan', async t => {
+  const { bot, halt, target } = fixture()
+  t.after(() => halt.dispose())
+  const task = await halt.controller.handle({ source: 'authenticated_player_chat',
+    senderUuid: commander, identityVerified: true, text: '!sara come' })
+  await flush()
+  bot.emit('physicsTick')
+  await flush()
+  assert.equal(bot.controlState.forward, true)
+  const resets = []
+  bot.on('path_reset', reason => resets.push(reason))
+  bot.emit('blockUpdate', { position: new Vec3(2, 64, 0), type: 1 }, { type: 0 })
+  await flush()
+  assert.deepEqual(resets, ['block_updated'])
+  assert.equal(bot.controlState.forward, false)
+  assert.equal(halt.controller.activeTaskId, task.taskId, halt.controller.events.at(-1).reason)
+  for (let i = 0; i < 60 && halt.controller.activeTaskId !== null; i++) {
+    bot.emit('physicsTick')
+    bot.physics.simulatePlayer(new physicsPackage.PlayerState(bot, bot.controlState),
+      { getBlock: p => bot.blockAt(p) }).apply(bot)
+    await flush()
+  }
+  assert.equal(halt.controller.activeTaskId, null)
+  assert.equal((await task.completion).state, 'COMPLETED')
+  assert.ok(bot.entity.position.distanceTo(target.position) <= 2.5)
+  assert.ok(!Object.values(bot.controlState).some(Boolean))
+})
+
+test('pinned physics discards held approach inputs on expiry before the next physicsTick', async t => {
+  let valid = true
+  const { bot, halt } = fixture({ authority: () => valid })
+  t.after(() => halt.dispose())
+  const task = await halt.controller.handle({ source: 'authenticated_player_chat',
+    senderUuid: commander, identityVerified: true, text: '!sara come' })
+  await flush()
+  bot.emit('physicsTick')
+  await flush()
+  assert.equal(bot.controlState.forward, true)
+  const start = bot.entity.position.clone()
+  bot.jumpQueued = true
+  const state = new physicsPackage.PlayerState(bot, bot.controlState)
+  valid = false
+  bot.physics.simulatePlayer(state, { getBlock: p => bot.blockAt(p) }).apply(bot)
+  assert.equal(bot.entity.position.distanceTo(start), 0)
+  assert.equal(bot.jumpQueued, false)
+  assert.equal(bot.pathfinder.goal, null)
+  assert.ok(!Object.values(bot.controlState).some(Boolean))
+  assert.equal((await task.completion).state, 'CANCELLED')
+})
+
+test('expiry inside a pinned pathfinder turn cannot resume stale path processing or escape the tick', async t => {
+  let valid = true
+  const { bot, halt } = fixture({ authority: () => valid })
+  t.after(() => halt.dispose())
+  const task = await halt.controller.handle({ source: 'authenticated_player_chat',
+    senderUuid: commander, identityVerified: true, text: '!sara come' })
+  await flush()
+  const look = bot.look
+  bot.look = (...args) => {
+    valid = false
+    return look(...args)
+  }
+  assert.doesNotThrow(() => bot.emit('physicsTick'))
+  assert.equal(bot.pathfinder.goal, null)
+  assert.ok(!Object.values(bot.controlState).some(Boolean))
+  assert.equal((await task.completion).state, 'CANCELLED')
 })

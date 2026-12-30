@@ -407,7 +407,7 @@ test('malformed timestamp and missing session never yield independent signature 
     client.emit('player_chat', {
       senderUuid: uuid, globalIndex: 0, plainMessage: '!sara stop', timestamp: 'invalid', previousMessages: []
     })
-    const flags = wire.take({ sender: uuid, globalIndex: 0 })
+    const flags = wire.take({ sender: uuid, globalIndex: 0, plainMessage: '!sara stop' })
     assert.equal(flags.timestampPresent, false)
     assert.equal(flags.signedDeltaBeforeMs, null)
     assert.equal(flags.signedDeltaAfterMs, null)

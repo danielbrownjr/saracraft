@@ -38,17 +38,36 @@ export async function startOwner({ directory, scenario, startupMs = 30_000, ttlM
       !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 60_000) {
     throw new RangeError('Invalid owner parameters')
   }
+  const session = scenario === 'inventory'
+    ? openSimulation({ actions: [], budget: 0, ttlMs })
+    : openSimulation({ actions: effects, budget: 3, ttlMs, scenario })
+  return serveSession({ session, directory, startupMs, report })
+}
+
+// The same bounded transport serves the connection supervisor. No launch
+// mode, grant or owner control is selected through the relay.
+export async function serveSession({ session, directory, startupMs = 30_000, report = () => {} }) {
+  try {
+    return await listen({ session, directory, startupMs, report })
+  } catch (error) {
+    await session.revoke()
+    throw error
+  }
+}
+
+async function listen({ session, directory, startupMs, report }) {
+  if (!session.ready || !Number.isSafeInteger(startupMs) || startupMs < 1 || startupMs > 30_000) {
+    throw new Error('Session unavailable')
+  }
+  const deadline = performance.now() + startupMs
   const dir = resolve(directory)
   const path = join(dir, 'mcp.sock')
   if (Buffer.byteLength(path) > 103) throw new RangeError('Socket path too long')
   // Refuse existing directories, symlinks and stale session paths.
   mkdirSync(dir, { mode: 0o700 })
-  const session = scenario === 'inventory'
-    ? openSimulation({ actions: [], budget: 0, ttlMs })
-    : openSimulation({ actions: effects, budget: 3, ttlMs, scenario })
   const server = createServer()
   const done = Promise.withResolvers()
-  let client, startup, deadline
+  let client, startup
   function disconnect() {
     client?.destroy()
     void session.disconnect()
@@ -71,12 +90,18 @@ export async function startOwner({ directory, scenario, startupMs = 30_000, ttlM
       client.once('close', () => clearTimeout(force))
     }
     const { bot } = session.world
-    const controlsCleared = bot.pathfinder.goal === null &&
-      Object.values(bot.controlState).every(value => value === false)
+    let controlsCleared = false
+    try {
+      // Mineflayer defines non-enumerable control accessors. Object.values
+      // would silently report success even if every input were still held.
+      const keys = Object.getOwnPropertyNames(bot.controlState)
+      controlsCleared = bot.pathfinder.goal === null && !bot.jumpQueued &&
+        keys.length > 0 && keys.every(key => bot.controlState[key] === false)
+    } catch {}
     const outcomes = session.events().filter(e => !['AUTHORIZED', 'RUNNING'].includes(e.state))
       .map(({ kind, state, reason }) => ({ kind, state, reason }))
     const result = { reason: session.signal.reason, ...receipt, controlsCleared, outcomes }
-    report({ event: 'CLOSED', ...result })
+    try { report({ event: 'CLOSED', ...result }) } catch {}
     done.resolve(result)
   }, { once: true })
 
@@ -112,14 +137,15 @@ export async function startOwner({ directory, scenario, startupMs = 30_000, ttlM
         ready()
       })
     })
+    if (!session.ready || performance.now() >= deadline) throw new Error('Session closed')
     chmodSync(path, 0o600)
   } catch {
+    if (server.listening) server.close()
     await session.revoke()
     try { rmdirSync(dir) } catch {}
     throw new Error('Owner socket unavailable')
   }
-  deadline = performance.now() + startupMs
-  startup = setTimeout(expireStartup, startupMs)
+  startup = setTimeout(expireStartup, Math.ceil(deadline - performance.now()))
   report({ event: 'READY' })
   return { path, session, done: done.promise }
 }

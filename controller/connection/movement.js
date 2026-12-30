@@ -32,7 +32,8 @@ export function commandReply(kind, result) {
 }
 
 // Attach before spawn to observe raw metadata. No goal is admitted until complete
-// telemetry is available. options supplies clocks/deadlines only for offline fixtures.
+// telemetry is available. Owner sessions supply a synchronous, monotonic
+// authority predicate. A failed check permanently closes this installation.
 function installMovement(bot, commanderUuid, report, options = {}) {
   const output = report
   report = (...args) => { try { output(...args) } catch {} }
@@ -42,7 +43,9 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   const cadenceMs = options.cadenceMs ?? 100
   if (!Number.isFinite(cadenceMs) || cadenceMs <= 0 || cadenceMs > 100) throw new RangeError('invalid movement cadence')
   const telemetry = options.telemetry ?? createTelemetry(bot, { now, policy })
+  const previousTicks = new Set(bot.listeners('physicsTick'))
   bot.loadPlugin(plugin)
+  const pathfinderTick = bot.listeners('physicsTick').find(listener => !previousTicks.has(listener))
   const movements = options.movements ?? new Movements(bot)
   Object.assign(movements, { canDig: false, canOpenDoors: false, allow1by1towers: false,
     allowParkour: false, allowSprinting: false, allowFreeMotion: false, maxDropDown: 1,
@@ -56,15 +59,36 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   const originalGoal = bot.pathfinder.setGoal.bind(bot.pathfinder)
   const originalControl = bot.setControlState.bind(bot)
   const originalClear = bot.clearControlStates.bind(bot)
+  const ownerBound = Object.hasOwn(options, 'authority')
+  let pendingLook = null
   let active = null
+  let planning = false
   let disconnected = false
   let disposed = false
   let haltingDepth = 0
+  function authorized(cancel) {
+    if (disposed || disconnected || options.signal?.aborted) return false
+    if (!ownerBound) return true
+    try {
+      const allowed = options.authority()
+      // The predicate may synchronously revoke the owner and abort execution.
+      if (allowed === true) return !disposed && !disconnected && !options.signal?.aborted
+      if (allowed instanceof Promise) void allowed.catch(() => {})
+    } catch {}
+    disconnected = true
+    cancel?.('UNAUTHORIZED')
+    try { halt() } catch {}
+    return false
+  }
+  function releaseControls() {
+    // Mineflayer 4.39.0 queues jumps separately from the held control bit.
+    try { originalClear() } finally { bot.jumpQueued = false }
+  }
   function rawHalt() {
     haltingDepth++
     let error
     try { originalGoal(null) } catch (err) { error = err }
-    try { originalClear() } catch (err) { error ??= err }
+    try { releaseControls() } catch (err) { error ??= err }
     haltingDepth--
     if (error) throw error
   }
@@ -76,16 +100,17 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     if (task.haltState === 'failed') throw new Error('HALT_FAILED')
   }
   function waitingForRoute(task) {
-    return task.partial === true || task.pickedUp || ((task.follow || task.collect) && task.goalInstalled && !task.path?.[0])
+    return task.partial || task.pickedUp || (task.goalInstalled && !task.path?.[0])
   }
   function clearWaitingControls() {
     haltingDepth++
-    try { originalClear() } finally { haltingDepth-- }
+    try { releaseControls() } finally { haltingDepth-- }
   }
   function read(task) {
     if (task.blocked === 'STATE_UNAVAILABLE') throw new Error('STATE_UNAVAILABLE')
-    // A stationary sample monitors hazards while an admitted dynamic goal waits
-    // or replans. It is never a substitute for a route step at actuation.
+    // Static approaches also exhaust/reset their array before the plugin emits
+    // goal_reached or a replacement route. Monitor stationary hazards in that
+    // gap, but never use the stationary sample to admit a control or turn.
     return task.blocked ? (task.unsafeSnapshot ?? null) : telemetry.readState(
       waitingForRoute(task) ? bot.entity?.position : (task.path?.[0] ?? task.proposedStep))
   }
@@ -109,7 +134,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   }
   function boundaryFailure(task) {
     const target = commanderEntity()
-    if (target !== task.target) return 'TARGET_CHANGED'
+    if (target !== task.target || target.id !== task.targetId) return 'TARGET_CHANGED'
     const failure = commanderFailure(bot, target, task.radius)
     if (failure) return failure
     const travel = bot.entity.position.distanceTo(task.start)
@@ -122,7 +147,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     return null
   }
   function guard(task) {
-    if (!task || task !== active || disposed || disconnected || task.signal.aborted || task.blocked || task.monitor.tripped) return false
+    if (!task || task !== active || task.finishing || task.signal.aborted || task.blocked || task.monitor.tripped) return false
     const failure = boundaryFailure(task)
     if (failure) {
       task.blocked = failure; task.cancel?.(failure); task.finish(false, failure); return false
@@ -133,31 +158,68 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     try { verdict = assessNavigation(snapshot, { now: now(), maxAgeMs: 1000, policy }) }
     catch { verdict = { safe: false, reason: 'STATE_UNAVAILABLE' }; snapshot = null }
     if (!verdict.safe) { rejectMovement(task, snapshot, verdict.reason); return false }
+    if (task !== active || task.finishing) return false
+    const changed = boundaryFailure(task)
+    if (changed) {
+      task.cancel(changed)
+      return false
+    }
     // Final synchronous R2 boundary: no promise, await or event emission follows
     // this check before invoking Mineflayer's original synchronous API.
-    return task === active && !task.signal.aborted && !task.blocked && task.monitor.tripped === null
+    return authorized(task.cancel) && task === active && !task.finishing &&
+      !task.signal.aborted && !task.blocked && task.monitor.tripped === null
+  }
+  function canActuate(task) {
+    if (!task || task.finishing || !task.goalInstalled || !authorized(task.cancel)) return false
+    const step = task.path?.[0]
+    if (!step || waitingForRoute(task)) {
+      clearWaitingControls()
+      return false
+    }
+    return bot.pathfinder.goal === task.goal && guard(task) && step === task.path?.[0]
   }
   const guardedControl = (control, value) => {
-    if (value === false && haltingDepth > 0) return originalControl(control, false)
-    const task = active
-    if (task && (task.pickedUp || task.partial || ((task.follow || task.collect) && !task.path?.[0]))) {
-      if (!value) return originalControl(control, false)
-      if (waitingForRoute(task)) clearWaitingControls()
-      return
-    }
-    if (guard(task)) return originalControl(control, value)
-    // Deassertions outside a task are halt operations, not ordinary navigation.
-    if (!value && !active) return originalControl(control, value)
+    if (value === false && (haltingDepth > 0 || !active?.path?.[0])) return originalControl(control, false)
+    if (canActuate(active) || value === false) return originalControl(control, value)
   }
   const guardedGoal = (goal, dynamic = false) => {
     if (goal === null) return originalGoal(null)
-    if (guard(active)) return originalGoal(goal, dynamic)
+    const task = active
+    if (task?.installing && task.goal === goal && task.follow === dynamic && guard(task)) {
+      task.installing = false
+      return originalGoal(goal, dynamic)
+    }
   }
   bot.setControlState = guardedControl
   bot.pathfinder.setGoal = guardedGoal
+  // Both the pathfinder and Mineflayer lookAt ultimately write yaw/pitch in
+  // bot.look. Allow the latter only in the synchronous lookAt call stack.
+  if (bot.look) {
+    const originalLook = bot.look.bind(bot)
+    bot.look = (...args) => {
+      if (pendingLook?.dispatching ? !pendingLook.check() : canActuate(active)) return originalLook(...args)
+      return Promise.resolve()
+    }
+  }
+  // Mineflayer simulates previously held inputs *before* emitting physicsTick.
+  // Its PlayerState also copies jumpQueued by value. A delayed timer or tick
+  // must not spend one more input after expiry. Preserve passive physics.
+  if (ownerBound && bot.physics?.simulatePlayer) {
+    const simulate = bot.physics.simulatePlayer.bind(bot.physics)
+    bot.physics.simulatePlayer = (state, world) => {
+      // The plugin also runs speculative simulations inside its tick. Those
+      // private player states are never applied to the bot.
+      if (!planning && (state.jumpQueued || Object.values(state.control).some(Boolean)) && !canActuate(active)) {
+        state.jumpQueued = false
+        state.control = { forward: false, back: false, left: false, right: false, jump: false, sprint: false, sneak: false }
+      }
+      return simulate(state, world)
+    }
+  }
 
   function halt(cancelInference = true) {
     if (cancelInference) cancelGoal()
+    pendingLook?.cancel('HALT')
     const task = active
     if (task) {
       task.blocked ??= 'HALT'
@@ -166,10 +228,11 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     } else rawHalt()
   }
   async function check(task) {
-    if (task !== active || task.checking || task.finishing) return
+    if (task !== active || task.finishing || !authorized(task.cancel) || task.checking) return
     task.checking = true
     try {
       const verdict = await task.monitor.check({ signal: task.signal })
+      if (task !== active || task.finishing || !authorized(task.cancel)) return
       if (!verdict.safe) {
         task.blocked ??= verdict.reason
         task.cancel?.(task.blocked)
@@ -182,7 +245,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   function move(uuid, { signal, radiusMax = 32, cancel }, follow, collect = false) {
     const target = commanderEntity()
     const failed = reason => Promise.resolve({verified: false, reason})
-    if (disconnected || disposed || signal.aborted) return failed('CANCELLED')
+    if (signal.aborted || !authorized(cancel)) return failed('CANCELLED')
     if (active) return failed('BUSY')
     const failure = commanderFailure(bot, target, Math.min(radiusMax, 32))
     if (failure) return failed(failure)
@@ -208,7 +271,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       }
     }
     return new Promise(resolve => {
-      const task = { signal, cancel, start, target, destination, follow, radius: Math.min(radiusMax, 32), path: null, proposedStep: null,
+      const task = { signal, cancel, start, target, targetId: target.id, destination, follow, goal, radius: Math.min(radiusMax, 32), path: null, proposedStep: null,
         blocked: null, finishing: false, checking: false, haltState: null, goalInstalled: false, collect, item, drop, before, pickedUp: false, partial: false }
       active = task
       const finish = (verified, reason = '') => {
@@ -225,7 +288,7 @@ function installMovement(bot, commanderUuid, report, options = {}) {
         resolve({ verified, reason, haltState: task.haltState, movementStopped: false })
       }
       const onCollect = (collector, collected) => {
-        if (active !== task || signal.aborted || collector !== bot.entity || collected !== item) return
+        if (active !== task || signal.aborted || collector !== bot.entity || collected !== item || !authorized(cancel)) return
         task.pickedUp = true
         task.path = null; task.proposedStep = null
         try { rawHalt() } catch { rejectMovement(task, null, 'STATE_UNAVAILABLE') }
@@ -253,12 +316,12 @@ function installMovement(bot, commanderUuid, report, options = {}) {
           const search = bot.pathfinder.getPathFromTo(movements, start, goal,
             { timeout: options.searchTimeoutMs ?? 100, tickTimeout: options.searchTickTimeoutMs ?? 10, searchRadius: 32 })
           let next = search.next().value?.result
-          const deadline = Date.now() + (options.searchTimeoutMs ?? 100)
-          while (next?.status === 'partial' && Date.now() < deadline && !signal.aborted) {
+          const deadline = performance.now() + (options.searchTimeoutMs ?? 100)
+          while (next?.status === 'partial' && performance.now() < deadline && !signal.aborted) {
             if (!Array.isArray(next.path) || next.path.some(p => p.toBreak?.length || p.toPlace?.length)) break
             task.partial = true
             await new Promise(resolve => setImmediate(resolve))
-            if (signal.aborted || task !== active) return
+            if (signal.aborted || task !== active || !authorized(cancel)) return
             next = search.next().value?.result
           }
           if (next?.status !== 'success' || !Array.isArray(next.path) ||
@@ -269,14 +332,16 @@ function installMovement(bot, commanderUuid, report, options = {}) {
           task.partial = false
           task.proposedStep = next.path[0] ?? (goal.isEnd(position.floored()) ? position.clone() : null)
           const verdict = await task.monitor.check({ signal })
+          if (task !== active || signal.aborted || !authorized(cancel)) return
           if (!verdict.safe) {
             task.blocked ??= verdict.reason; cancel?.(task.blocked); finish(false, task.blocked); reportTrip(task, verdict); return
           }
           if (!guard(task)) return
           // guardedGoal repeats R2 immediately before the actual goal API.
+          task.installing = true
           bot.pathfinder.setGoal(goal, follow)
           task.goalInstalled = true
-          if (follow || collect) task.proposedStep = null
+          task.proposedStep = null
         } catch {
           if (!task.finishing) rejectMovement(task, null, 'STATE_UNAVAILABLE')
         }
@@ -284,28 +349,51 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     })
   }
   const controller = new SaraController({ commanderUuid, limits: options.controllerOptions?.limits,
+    bindExecutive: ownerBound ? options.bindExecutive : undefined,
     bindSimulation: takeSimulationBinding(bot), adapter: {
     follow: (uuid, opts) => move(uuid, opts, true), comeHere: (uuid, opts) => move(uuid, opts, false),
     status: async (uuid, { signal }) => {
-      if (signal.aborted || disconnected || disposed) return { verified: false, reason: 'CANCELLED' }
+      if (ownerBound || signal.aborted || disconnected || disposed) return { verified: false, reason: 'CANCELLED' }
       const state = observeGameplay(bot, commanderEntity())
       if (!state) return { verified: false, reason: 'OBSERVATION_UNAVAILABLE' }
       report('gameplay_observation', state)
       bot.chat(statusText(state))
       return { verified: true }
     },
-    look: async (uuid, { signal }) => {
+    look: async (uuid, { signal, cancel }) => {
       const target = commanderEntity()
       const check = () => {
-        if (signal.aborted || disconnected || disposed) return 'CANCELLED'
+        if (signal.aborted || !authorized(cancel)) return 'CANCELLED'
         if (commanderEntity() !== target) return 'TARGET_CHANGED'
         return commanderFailure(bot, target, 32)
       }
       const failure = check()
       if (failure) return { verified: false, reason: failure }
+      const action = { check, cancel, target, dispatching: false }
+      pendingLook = action
+      const timer = setInterval(() => {
+        const reason = check()
+        if (reason) cancel(reason)
+      }, cadenceMs)
+      timer.unref?.()
+      const clear = () => {
+        clearInterval(timer)
+        if (pendingLook === action) pendingLook = null
+      }
+      signal.addEventListener('abort', clear, { once: true })
       try {
-        await bot.lookAt(target.position.offset(0, (target.height ?? 1.6) * 0.9, 0), true)
+        const point = target.position.offset(0, (target.height ?? 1.6) * 0.9, 0)
+        const reason = check()
+        if (reason) return { verified: false, reason }
+        action.dispatching = true
+        const turn = bot.lookAt(point, true)
+        action.dispatching = false
+        await turn
       } catch { return { verified: false, reason: check() ?? 'ORIENTATION_UNVERIFIED' } }
+      finally {
+        signal.removeEventListener('abort', clear)
+        clear()
+      }
       const reason = check()
       if (reason) return { verified: false, reason }
       return facing(bot, target) ? { verified: true } : { verified: false, reason: 'ORIENTATION_UNVERIFIED' }
@@ -315,34 +403,47 @@ function installMovement(bot, commanderUuid, report, options = {}) {
   } })
   function pathUpdate(result) {
     const task = active
-    if (!task || task.finishing || task.pickedUp) return
+    if (!task?.goalInstalled || task.finishing || task.pickedUp ||
+        bot.pathfinder.goal !== task.goal || !authorized(task.cancel)) {
+      // 2.4.5 assigns this array after the event, even on a synchronous halt.
+      if (result) result.path = []
+      return
+    }
     // 2.4.5 keeps and shifts this exact array after emitting path_update. Retaining
     // its reference makes path[0] the actual next step at each control call.
     task.path = result?.path
     task.proposedStep = null
-    if (result?.status === 'partial' && Array.isArray(task.path) && !task.path.some(p => p.toBreak?.length || p.toPlace?.length)) {
+    if (result?.status === 'partial' && Array.isArray(task.path) && !task.path.some(p => !p || p.toBreak?.length || p.toPlace?.length)) {
+      result.path = []
       task.partial = true; task.path = null; clearWaitingControls(); void check(task); return
     }
     task.partial = false
     if (!Array.isArray(task.path) || result.status !== 'success' ||
-        task.path.some(p => p.toBreak?.length || p.toPlace?.length)) rejectMovement(task, null, 'UNKNOWN_STATE')
-    else {
+        task.path.some(p => !p || p.toBreak?.length || p.toPlace?.length)) {
+      if (result) result.path = []
+      rejectMovement(task, null, 'UNKNOWN_STATE')
+    } else {
       if (waitingForRoute(task)) clearWaitingControls()
       void check(task)
     }
   }
   function pathReset(reason) {
-    if (!active || active.finishing || active.haltState) return
-    active.path = null
-    active.partial = false
-    if (reason !== 'goal_updated') active.proposedStep = null
-    haltingDepth++
-    try { originalClear() } finally { haltingDepth-- }
-    if (reason === 'stuck') rejectMovement(active, null, 'UNKNOWN_STATE')
+    const task = active
+    if (!task || task.finishing || task.haltState || !authorized(task.cancel)) return
+    task.path = null
+    task.partial = false
+    task.proposedStep = null
+    clearWaitingControls()
+    if (reason === 'stuck') rejectMovement(task, null, 'UNKNOWN_STATE')
   }
   function tick() {
+    if (pendingLook) {
+      const action = pendingLook
+      const reason = action.check()
+      if (reason) action.cancel(reason)
+    }
     const task = active
-    if (!task || task.finishing) return
+    if (!task || task.finishing || !authorized(task.cancel)) return
     const failure = boundaryFailure(task)
     if (failure) {
       task.cancel?.(failure); task.finish(false, failure); return
@@ -358,13 +459,25 @@ function installMovement(bot, commanderUuid, report, options = {}) {
         task.finish(true); return
       }
     }
-    if (guard(task) && !task.finishing && !task.partial && task.destination && !task.follow && !task.collect && p.distanceTo(task.destination) <= 2.5) task.finish(true)
+    if (guard(task) && task.goalInstalled && !task.partial && !task.follow && !task.collect && p.distanceTo(task.destination) <= 2.5) task.finish(true)
     void check(task)
   }
-  // goal_reached is emitted for static come-here goals; follow stays active.
-  function goalReached() {
+  function advancePathfinder() {
     const task = active
-    if (task && !task.partial && !task.follow && !task.collect && bot.entity?.position?.distanceTo(task.destination) <= 2.5 && guard(task)) task.finish(true)
+    if (planning || !task?.goalInstalled || task.finishing || task.pickedUp || !authorized(task.cancel)) return
+    planning = true
+    try { pathfinderTick.call(bot) } catch {
+      // 2.4.5 can dereference the old first node after a synchronous halt
+      // inside look/control clears the path. Never restart a cancelled task.
+      // Any fault while the task is still active is a safety failure.
+      if (active === task) rejectMovement(task, null, 'STATE_UNAVAILABLE')
+    } finally { planning = false }
+  }
+  // goal_reached is emitted for static come-here goals; follow stays active.
+  function goalReached(goal) {
+    const task = active
+    if (!task?.goalInstalled || (goal !== undefined && goal !== task.goal) || !authorized(task.cancel)) return
+    if (!task.partial && !task.follow && !task.collect && bot.entity?.position?.distanceTo(task.destination) <= 2.5 && guard(task)) task.finish(true)
   }
   const confirmation = new PlanConfirmation(options.confirmationNow)
   let lastChatIndex = -1
@@ -378,10 +491,17 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       report('goal_end', { reason: 'CANCELLED' })
     }
   }
+  const refuseStop = reason => report('signed_stop_refused', { reason })
   async function playerChat(packet) {
     const { allowSupervisedClockSkew, ...wire } = options.chatWire.take(packet)
     if (!isCommandCandidate(packet?.plainMessage)) return
+    // The wire proof covers the original text. Only the parser decides intent.
     const command = parseCommand(packet.plainMessage)
+    if (ownerBound && command?.kind !== 'stop') {
+      // Recognize malformed STOP attempts for private diagnostics only.
+      if (/^\s*!sara\s+(?:stop|cancel)/i.test(packet.plainMessage)) refuseStop('STOP_TEXT')
+      return
+    }
     const request = options.inference ? goalRequest(packet.plainMessage) : null
     const id = options.inference ? confirmationId(packet.plainMessage) : null
     const index = packet.globalIndex
@@ -396,14 +516,30 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       commandParsed: movementCommands.has(command?.kind) || request !== null || id !== null
     }
     const signatureVerified = packet.verified === true
-    const signatureAccepted = signatureVerified || (policy === 'supervised-dry' && allowSupervisedClockSkew === true)
+    // Only a parsed STOP reaches this point for an executive owner.
+    // The pin marks *any* future lead unverified. The wire proof requires
+    // a valid signature, intact advancing session and the existing 250 ms bound.
+    const signatureAccepted = signatureVerified ||
+      ((ownerBound || policy === 'supervised-dry') && allowSupervisedClockSkew === true)
+    if (ownerBound) {
+      if (disconnected || disposed) return refuseStop('CLOSED')
+      if (!checks.encryptedTransport) return refuseStop('TRANSPORT')
+      if (!checks.commanderMatched || !checks.commanderInRoster) return refuseStop('COMMANDER')
+      if (!checks.indexFresh) return refuseStop('INDEX')
+      if (wire.signedAdvance !== true) return refuseStop('SIGNATURE')
+      if (!signatureAccepted) return refuseStop('CLOCK')
+    }
     const envelope = commandEnvelope({ sender: packet.sender, plainMessage: packet.plainMessage,
       authenticated: signatureAccepted && Object.values(checks).every(Boolean) && wire.packedSignaturesResolved !== false }, commanderUuid)
     if (!envelope) {
+      if (ownerBound) return refuseStop('SIGNATURE')
       report('movement_ignored', { signatureVerified, ...checks, ...wire })
       return
     }
     lastChatIndex = index
+    if (ownerBound) {
+      try { return options.ownerStop() } finally { shutdown() }
+    }
     // A mismatched or duplicate token must not supersede an in-flight goal.
     if (id !== null) {
       if (disconnected || disposed) return
@@ -461,7 +597,22 @@ function installMovement(bot, commanderUuid, report, options = {}) {
       }
     }
   }
-  function stateChanged() { if (active) void check(active) }
+  function stateChanged() {
+    const task = active
+    if (!task || task.finishing) return
+    const failure = boundaryFailure(task)
+    if (failure) { task.cancel(failure); return }
+    void check(task)
+  }
+  function entityGone(entity) {
+    // Mineflayer emits this before invalidating the entity and clearing the
+    // roster. Do not allow another tick on the still-visible old reference.
+    const task = active
+    if (entity && (task?.target === entity || (task?.item === entity && !task.pickedUp))) task.cancel('TARGET_CHANGED')
+    if (entity && pendingLook?.target === entity) pendingLook.cancel('TARGET_CHANGED')
+    stateChanged()
+  }
+  const stateEvents = ['blockUpdate', 'entityMoved', 'entitySpawn', 'playerLeft', 'entityUpdate', 'chunkColumnUnload', 'chunkColumnLoad']
   function end() {
     cancelGoal()
     disconnected = true
@@ -482,9 +633,11 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     disposed = true
     bot._client.removeListener('playerChat', onPlayerChat)
     options.chatWire.dispose()
-    for (const name of ['blockUpdate', 'entityMoved', 'entitySpawn', 'entityGone', 'entityUpdate', 'chunkColumnUnload', 'chunkColumnLoad']) bot.removeListener(name, stateChanged)
+    for (const name of stateEvents) bot.removeListener(name, stateChanged)
+    bot.removeListener('entityGone', entityGone)
     bot.removeListener('path_update', pathUpdate); bot.removeListener('path_reset', pathReset)
     bot.removeListener('physicsTick', tick); bot.removeListener('goal_reached', goalReached)
+    bot.removeListener('physicsTick', advancePathfinder)
     options.signal?.removeEventListener('abort', shutdown)
     bot.removeListener('death', shutdown)
     bot.removeListener('respawn', shutdown)
@@ -493,8 +646,13 @@ function installMovement(bot, commanderUuid, report, options = {}) {
     // must not regain access to ordinary controls after disconnect/disposal.
   }
   bot.on('path_update', pathUpdate); bot.on('path_reset', pathReset)
+  if (pathfinderTick) {
+    bot.removeListener('physicsTick', pathfinderTick)
+    bot.on('physicsTick', advancePathfinder)
+  }
   bot.prependListener('physicsTick', tick); bot.on('goal_reached', goalReached)
-  for (const name of ['blockUpdate', 'entityMoved', 'entitySpawn', 'entityGone', 'entityUpdate', 'chunkColumnUnload', 'chunkColumnLoad']) bot.on(name, stateChanged)
+  for (const name of stateEvents) bot.on(name, stateChanged)
+  bot.on('entityGone', entityGone)
   const onPlayerChat = packet => { void playerChat(packet).catch(() => shutdown()) }
   bot._client.on('playerChat', onPlayerChat)
   bot.once('end', end)

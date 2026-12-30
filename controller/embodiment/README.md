@@ -7,6 +7,10 @@ effects against a [synthetic world](../connection/synthetic-world.js).
 The [MVP roadmap](../../docs/mvp-roadmap.md) and its acceptance criteria
 remain unchanged.
 
+The [attended owner and EMB03-B plan](attended.md) describe the separately
+gated live-adapter integration and [private game memory](game-memory.md).
+The examples below remain synthetic.
+
 ## Offline checks from the repository root
 
 Use Linux, Node 22.23.5 and npm 10.9.9. The first command replaces the
