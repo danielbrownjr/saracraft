@@ -16,7 +16,7 @@ function tool(name, fields = [], required = false) {
 }
 
 const sample = {
-  model: 'gpt-5.5', stream: true, store: false, tool_choice: 'auto', parallel_tool_calls: true,
+  model: 'gpt-6.2-sol', stream: true, store: false, tool_choice: 'auto', parallel_tool_calls: true,
   reasoning: {}, include: [], prompt_cache_key: 'fixture', client_metadata: {},
   input: [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }],
   tools: [
@@ -37,6 +37,8 @@ function rejectChange(change) {
 test('the trial has no provider override and only the offline copy selects loopback', () => {
   const trial = read('config.toml')
   assert.doesNotMatch(trial, /model_provider|base_url|env_key|127\.0\.0\.1/)
+  assert.match(trial, /^model = "gpt-6\.2-sol"$/m)
+  assert.match(trial, /^forced_login_method = "chatgpt"$/m)
   assert.match(trial, /\[agents\]\nenabled = false/)
   assert.match(trial, /model_catalog_json = "\/opt\/game\/catalog.json"/)
   const mock = mockConfig(trial)
@@ -50,6 +52,7 @@ test('the trial has no provider override and only the offline copy selects loopb
 test('require one restricted model and reject fallback, missing or permissive metadata', () => {
   assert.equal(sha256(catalog), catalogHash)
   const entry = checkCatalog(JSON.parse(catalog))
+  assert.equal(entry.slug, 'gpt-6.2-sol')
   assert.throws(() => checkCatalog({ models: [entry, entry] }))
   for (const patch of [{ slug: 'other' }, { tool_mode: 'code_mode_only' }, { tool_mode: undefined },
     { multi_agent_version: 'v2' }, { multi_agent_version: null }, { apply_patch_tool_type: 'freeform' },
@@ -67,6 +70,7 @@ test('accept exactly the resource helpers and the six direct gameplay functions'
 })
 
 test('refuse a different model, missing static instructions, duplicate members or extra surfaces', () => {
+  rejectChange(r => { r.model = 'gpt-5.5' })
   rejectChange(r => { r.model = 'other' })
   rejectChange(r => { r.input = [] })
   rejectChange(r => { r.store = true })

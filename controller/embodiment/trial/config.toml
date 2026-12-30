@@ -1,5 +1,5 @@
 # For a fresh, isolated CODEX_HOME only. No secrets or environment forwarding.
-model = "gpt-5.5"
+model = "gpt-6.2-sol"
 model_catalog_json = "/opt/game/catalog.json"
 forced_login_method = "chatgpt"
 approval_policy = "never"
