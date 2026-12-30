@@ -63,8 +63,8 @@ feature states with the template. Reject unexpected servers, policies,
 hooks, instructions, model providers or active capabilities. Inspect the
 actual account restrictions before proceeding. On 0.180.0 use strict
 validation on App Server and exec only. The two list commands reject
-the strict flag. Configuration listings
-alone do not establish the available tools.
+the strict flag. Configuration listings alone do not establish the
+available tools.
 
 For each catalog check, start a fresh zero-effect owner **from the host
 checkout** with a new, nonexistent directory under a private parent.
@@ -99,6 +99,12 @@ checks the shell gate. Native resource helpers can still exist and
 Keep filesystem effects denied, including access from model tools to CLI
 state. Verify the selected model and effective local restrictions. Stop if
 any forbidden capability is available or its denial cannot be established.
+
+The 0.180.0 feature listing also kept `daemon_updates` enabled with the
+template, while `daemon_auto_start` was disabled. Require no shared
+daemon or control socket, immutable binaries and no updater egress.
+Check those controls outside the CLI. A configuration flag alone cannot
+establish that isolation.
 
 ## Future operator run
 

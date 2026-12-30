@@ -44,14 +44,14 @@ directory name under a trusted private parent. The complete socket path
 must fit in 103 UTF-8 bytes.
 
 ```sh
-node controller/embodiment/owner.js present "$XDG_RUNTIME_DIR/game-a"
+node controller/embodiment/owner.js present "${XDG_RUNTIME_DIR:?private runtime directory required}/game-a"
 ```
 
 After READY, a mock client in a second terminal can launch the following
 transport and send newline-delimited JSON on its stdin.
 
 ```sh
-node controller/embodiment/relay.mjs "$XDG_RUNTIME_DIR/game-a/mcp.sock"
+node controller/embodiment/relay.mjs "${XDG_RUNTIME_DIR:?private runtime directory required}/game-a/mcp.sock"
 ```
 
 The owner creates the directory with mode 0700 and the socket with mode
