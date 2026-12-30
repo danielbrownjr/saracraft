@@ -83,6 +83,7 @@ function observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, sta
       bot.removeListener('playerJoined', player)
       bot.removeListener('playerUpdated', player)
       bot.removeListener('entitySpawn', complete)
+      bot.removeListener('health', complete)
     }
     function closeMovement() {
       clearReadiness()
@@ -168,7 +169,10 @@ function observe(createBot, report, signal, timeoutMs, heartbeatMs, closeMs, sta
     }
     bot.on('playerJoined', player)
     bot.on('playerUpdated', player)
-    if (admitMovement !== undefined) bot.on('entitySpawn', complete)
+    if (admitMovement !== undefined) {
+      bot.on('entitySpawn', complete)
+      bot.on('health', complete)
+    }
     bot.on('error', error => finish(classify('error', error)))
     bot.on('kicked', reason => finish(classify('kicked', reason)))
     bot.once('end', () => {

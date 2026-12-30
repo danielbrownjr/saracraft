@@ -18,7 +18,7 @@ const deadline = { timeout: 8000 }
 
 // Exercise the actual connection supervisor, wire hooks, strict telemetry,
 // controller, session, socket and subprocess relay. No TCP or credentials.
-function setup(t, { interrupt = false, ttlMs = 5000 } = {}) {
+function setup(t, { interrupt = false, ttlMs = 5000, initialPackets } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'sc-'))
   const directory = join(root, 's'), memoryDirectory = join(root, 'm')
   const owner = new AbortController(), executive = new AbortController()
@@ -70,9 +70,12 @@ function setup(t, { interrupt = false, ttlMs = 5000 } = {}) {
       setImmediate(() => {
         bot.entity = self
         bot.emit('login')
-        bot.emit('spawn')
-        bot.emit('chunkColumnLoad')
-        bot.emit('playerJoined', bot.players.target)
+        if (initialPackets) initialPackets(bot)
+        else {
+          bot.emit('spawn')
+          bot.emit('chunkColumnLoad')
+          bot.emit('playerJoined', bot.players.target)
+        }
         refresh()
       })
       return bot
@@ -239,18 +242,26 @@ async function waiting(t, beforeReady = 0, selfOnly = false) {
   delete bot.entities[entity.id]
   roster.entity = undefined
   if (selfOnly) bot.players.target = { uuid: identity.uuid }
+  function arrive() {
+    bot.players.target = roster
+    bot.players.target.entity = entity
+    bot.entities[entity.id] = entity
+    bot.emit('entitySpawn', entity)
+  }
+  const pending = timedStart(t, f, beforeReady)
+  await turn()
+  assert.equal(existsSync(options.directory), false)
+  assert.equal(f.state.events.length, 0)
+  return { ...pending, arrive }
+}
+
+function timedStart(t, f, beforeReady = 0) {
   let now = 0
   t.mock.method(performance, 'now', () => now)
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
   function advance(ms, fire = true) {
     now += ms
     if (fire) t.mock.timers.tick(ms)
-  }
-  function arrive() {
-    bot.players.target = roster
-    bot.players.target.entity = entity
-    bot.entities[entity.id] = entity
-    bot.emit('entitySpawn', entity)
   }
   const timers = new Set()
   for (const kind of ['Timeout', 'Interval']) {
@@ -262,16 +273,13 @@ async function waiting(t, beforeReady = 0, selfOnly = false) {
     })
     t.mock.method(globalThis, 'clear' + kind, handle => { timers.delete(handle); clear(handle) })
   }
-  const done = runAttended(options)
+  const done = runAttended(f.options)
   advance(beforeReady)
-  await turn()
-  assert.equal(existsSync(options.directory), false)
-  assert.equal(f.state.events.length, 0)
-  return { ...f, advance, arrive, done, timers }
+  return { ...f, advance, done, timers }
 }
 
 function noWaiters(bot) {
-  for (const event of ['playerJoined', 'playerUpdated', 'entitySpawn']) {
+  for (const event of ['playerJoined', 'playerUpdated', 'entitySpawn', 'health']) {
     assert.equal(bot.listenerCount(event), 0, event)
   }
 }
@@ -423,4 +431,111 @@ test('R3 a competing post-halt claim preserves the receipt, previous snapshot an
   assert.equal(existsSync(client.stage.path), false)
   assert.equal(f.state.launches, 1)
   t.diagnostic(JSON.stringify(receipt))
+})
+
+for (const order of ['health first', 'chunk first']) {
+  test('N1 pinned health plugin admits once with ' + order, deadline, async t => {
+    const sequence = []
+    const f = setup(t, { initialPackets(bot) {
+      bot.emit('playerJoined', bot.players.target)
+      if (order === 'chunk first') bot.emit('chunkColumnLoad')
+      bot._client.emit('update_health', { health: 20, food: 20, foodSaturation: 5 })
+      if (order === 'health first') bot.emit('chunkColumnLoad')
+    } })
+    delete f.bot.health
+    f.bot.supportFeature = () => false
+    createRequire(import.meta.url)('mineflayer/lib/plugins/health')(f.bot, { respawn: false })
+    f.bot.once('spawn', () => sequence.push(['spawn', f.bot.health, existsSync(f.options.directory)]))
+    f.bot.once('health', () => sequence.push(['health', f.bot.health, existsSync(f.options.directory)]))
+    const client = await f.start()
+    assert.deepEqual(sequence, [['spawn', undefined, false], ['health', 20, false]])
+    assert.equal((await client.call('status')).health, 20)
+    assert.equal(f.state.events.filter(e => e.event === 'READY').length, 1)
+    assert.equal(f.bot.listenerCount('health'), 0)
+    f.owner.abort()
+    const result = await client.done
+    noWaiters(f.bot)
+    assert.deepEqual(result.outcomes, [])
+    assert.ok(result.controlsCleared && result.transportClosed)
+    t.diagnostic(JSON.stringify({ order, sequence }))
+  })
+}
+
+// Widen the pinned plugin's spawn-to-health gap to exercise races and expiry.
+async function waitingForHealth(t) {
+  const f = setup(t)
+  delete f.bot.health
+  const pending = timedStart(t, f, 20_000)
+  await turn()
+  assert.equal(existsSync(f.options.directory), false)
+  assert.deepEqual(f.state.events, [])
+  return pending
+}
+
+test('N1 delayed health leaves only the original startup budget for MCP', deadline, async t => {
+  const f = await waitingForHealth(t)
+  f.advance(9999)
+  assert.equal(existsSync(f.options.directory), false)
+  f.bot.health = 20
+  f.bot.emit('health')
+  const stage = await Promise.race([f.staged.promise, f.done.then(() => assert.fail('premature close'))])
+  assert.ok(existsSync(stage.path))
+  assert.equal(f.bot.listenerCount('health'), 0)
+  f.advance(1)
+  const result = await f.done
+  noWaiters(f.bot)
+  assert.deepEqual(result.outcomes, [])
+  assert.ok(result.transportClosed && result.controlsCleared)
+  assert.equal(existsSync(stage.path), false)
+  assert.equal(f.timers.size, 0)
+})
+
+for (const event of ['timeout', 'late health', 'zero', 'negative', 'NaN', 'infinite', 'null', 'string',
+  'STOP', 'inhibit', 'disconnect', 'executive loss', 'identity change', 'signing change']) {
+  test('N1 closes while waiting for health on ' + event + ' and ignores late health', deadline, async t => {
+    const f = await waitingForHealth(t)
+    const { bot } = f
+    const health = value => { bot.health = value; bot.emit('health') }
+    switch (event) {
+      case 'timeout': f.advance(10_000); break
+      case 'late health': f.advance(10_001, false); health(20); break
+      case 'zero': health(0); break
+      case 'negative': health(-1); break
+      case 'NaN': health(NaN); break
+      case 'infinite': health(Infinity); break
+      case 'null': health(null); break
+      case 'string': health('20'); break
+      case 'STOP': f.owner.abort(); break
+      case 'inhibit': f.state.inhibited = true; f.advance(50); break
+      case 'disconnect': bot.emit('end'); break
+      case 'executive loss': f.executive.abort(); break
+      case 'identity change': bot._client.uuid = commanderUuid; f.advance(50); break
+      case 'signing change': bot._client._session = { uuid: 'other' }; f.advance(50); break
+    }
+    const result = await f.done
+    if (event === 'STOP') assert.equal(result.reason, 'STOP')
+    if (event === 'inhibit') assert.equal(result.reason, 'INHIBITED')
+    assert.equal(result.storage, 'EMPTY')
+    assert.ok(result.transportClosed)
+    noWaiters(bot)
+    assert.equal(f.timers.size, 0)
+    health(20)
+    f.advance(100_000)
+    await turn()
+    assert.equal(existsSync(f.options.directory), false)
+    assert.deepEqual(f.state.events, [])
+    assert.equal(f.state.launches, 1)
+    assert.equal(bot.controlState.forward, false)
+    assert.equal(bot.pathfinder.goal, null)
+  })
+}
+
+test('N1 a missing health value after admission still disconnects', deadline, async t => {
+  const f = setup(t)
+  const client = await f.start()
+  delete f.bot.health
+  const result = await client.done
+  assert.equal(result.reason, 'DISCONNECTED')
+  assert.deepEqual(result.outcomes, [])
+  assert.ok(result.controlsCleared && result.transportClosed)
 })

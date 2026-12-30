@@ -54,6 +54,7 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
   const connection = new AbortController()
   const startupDeadline = performance.now() + 30_000
   let transportClosed = false
+  let healthInitialized = false
   let bot, session, serving, player, self, signingSession, signingId, result
   const stop = () => { void session?.stop(); connection.abort() }
   const lost = () => { void session?.disconnect(); connection.abort() }
@@ -65,10 +66,15 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
     if (executiveSignal.aborted || connection.signal.aborted) return 'DISCONNECTED'
     if (isInhibited() !== false) return 'INHIBITED'
     if (!session?.initialized && performance.now() >= startupDeadline) return 'EXPIRED'
+    // Mineflayer can emit spawn inside the first update_health handler,
+    // before assigning health. Only the initial absence is retriable.
+    if (bot && (healthInitialized || bot.health !== undefined)) {
+      if (!Number.isFinite(bot.health) || bot.health <= 0) return 'DISCONNECTED'
+      healthInitialized = true
+    }
     if (self) {
       if (!authenticated(bot) || bot._client._session !== signingSession || signingSession.uuid !== signingId ||
-          bot.entity !== self || self.isValid === false || bot.entities?.[self.id] !== self ||
-          !Number.isFinite(bot.health) || bot.health <= 0) return 'DISCONNECTED'
+          bot.entity !== self || self.isValid === false || bot.entities?.[self.id] !== self) return 'DISCONNECTED'
       const current = findCommander(bot, commander)
       if (current === false || (player && current !== player)) return 'TARGET_CHANGED'
     }
@@ -102,7 +108,7 @@ export async function runAttended({ createBot, commanderUuid, directory, grant, 
         }
         if (!self || !session.ready) return false
         player = findCommander(bot, commander)
-        return player === null ? 'waiting' : Boolean(player)
+        return player === null || !healthInitialized ? 'waiting' : Boolean(player)
       },
       onClosing() { void session?.disconnect() },
       report(event) {
