@@ -31,6 +31,7 @@ export function reasonCode(reason, fallback = 'NOT_VERIFIED') {
 export class SaraController {
   #adapter;
   #commander;
+  #executive = false;
   #limits;
   #active = null;
   #seq = 0;
@@ -38,7 +39,7 @@ export class SaraController {
   #blocked = false;
   #idleStop = null;
 
-  constructor({ adapter, commanderUuid, limits = {}, bindSimulation }) {
+  constructor({ adapter, commanderUuid, limits = {}, bindSimulation, bindExecutive }) {
     if (!adapter || !['follow', 'gather', 'returnHome', 'halt'].every(k => typeof adapter[k] === 'function')) {
       throw new Error('adapter requires follow, gather, returnHome, halt functions');
     }
@@ -52,8 +53,16 @@ export class SaraController {
     this.#adapter = adapter;
     this.#commander = commanderUuid.toLowerCase();
     this.#limits = { ...LIMITS, ...limits };
-    // Constructor-only wiring for a separate synthetic controller. No existing
-    // controller can be attached and the live connection supplies no binding.
+    // Constructor-only ports. No attachment to an existing controller, no
+    // user-provided envelope, target, arbitrary arguments or follow in live mode.
+    if (bindExecutive !== undefined) {
+      if (commanderUuid === SIMULATION_TARGET || bindSimulation !== undefined) {
+        throw new Error('Executive requires a separate player controller');
+      }
+      this.#executive = true;
+      bindExecutive(kind => ['look', 'comeHere', 'collect'].includes(kind)
+        ? this.#dispatch({ kind }) : { accepted: false, reason: 'UNKNOWN_COMMAND' });
+    }
     if (bindSimulation !== undefined) {
       if (commanderUuid !== SIMULATION_TARGET) throw new Error('Simulation requires a fixture target');
       this.#commander = null;
@@ -111,7 +120,7 @@ export class SaraController {
   }
 
   async handle(envelope) {
-    if (!this.#commander || !validateEnvelope(envelope, this.#commander)) return { accepted: false, reason: 'UNAUTHORIZED' };
+    if (this.#executive || !this.#commander || !validateEnvelope(envelope, this.#commander)) return { accepted: false, reason: 'UNAUTHORIZED' };
     const command = parseCommand(envelope.text);
     if (!command) return { accepted: false, reason: 'UNKNOWN_COMMAND' };
     return this.#dispatch(command);
