@@ -103,7 +103,7 @@ test('only a matching pending tool cancellation revokes synchronously and suppre
   const exchange = await channel(() => pending.promise, { onCancel: () => { revoked++ } })
   const cancel = params => exchange(frame(undefined, 'notifications/cancelled', params))
   const active = exchange(frame(2, 'tools/call', { name: 'come_to_commander' }))
-  for (const params of [{ requestId: 1 }, { requestId: '2' }, { requestId: 2, reason: {} }, {}]) {
+  for (const params of [{ requestId: 1 }, { requestId: '2' }, { requestId: 3, reason: {} }, {}]) {
     assert.equal(await cancel(params), undefined)
   }
   assert.equal(revoked, 0)
@@ -115,6 +115,22 @@ test('only a matching pending tool cancellation revokes synchronously and suppre
   assert.equal(await active, undefined)
   assert.equal((await rpc(exchange, 2, 'tools/call', { name: 'observe' })).error.code, -32600)
   assert.equal(revoked, 1)
+})
+
+test('malformed cancellation details cannot veto an unambiguous matching request ID', async () => {
+  const pending = Promise.withResolvers()
+  let revoked = 0
+  const exchange = await channel(() => pending.promise, { onCancel: () => { revoked++ } })
+  const active = exchange(frame(0, 'tools/call', { name: 'come_to_commander' }))
+  const duplicate = '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"requestId":0}}'
+  assert.equal(JSON.parse(await exchange(duplicate)).error.code, -32600)
+  assert.equal(revoked, 0)
+  const cancelled = exchange(frame(undefined, 'notifications/cancelled',
+    { requestId: 0, reason: {}, _meta: null, extra: true }))
+  assert.equal(revoked, 1)
+  pending.resolve({ state: 'COMPLETED' })
+  assert.equal(await cancelled, undefined)
+  assert.equal(await active, undefined)
 })
 
 test('cancellation after a tool result is ignored', async () => {

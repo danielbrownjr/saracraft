@@ -1,13 +1,94 @@
-# Attended synthetic trial • preparation only
+# Offline client preflight and attended synthetic trial
 
-These instructions are for a **separately authorized** trial. They do not
-run as part of the offline demo. Use the same [objective](objective.txt)
-for all three cases. The operator selects the fixture and Codex selects
-the tools and order. Do not run the scripted client or supply a transcript.
+Only the first section is an offline test. The procedure after it requires
+**separate authorization** for provisioning, authentication and inference.
+
+## Credential-free preflight
+
+Run from a trusted checkout on x86-64 Linux with Node 22.23.5, the locked
+[connection dependencies](../README.md#offline-checks-from-the-repository-root),
+the standalone Codex CLI 0.180.0 and an existing unprivileged
+`/usr/bin/bwrap` installation (tested with 0.11.1). User, mount, PID and
+network namespaces and the glibc library paths in [the launcher](preflight.mjs)
+must be available. Use a short, private local temporary path so that Unix
+socket names fit in 103 bytes. No account, API key or model service is needed.
+
+```sh
+node --test controller/embodiment/trial/*.test.mjs
+node controller/embodiment/trial/preflight.mjs "$(command -v codex)"
+```
+
+The launcher checks the CLI binary digest and uses two fresh, zero-effect
+owners. Each stage has its own temporary home, empty environment apart from
+HOME, CODEX_HOME and PATH, empty read-only /work, private PID namespace
+and loopback-only network. Only the required binaries, libraries, reviewed
+files and current socket are bound in. The launcher removes its scratch
+directory on exit. Each sandbox has a 20-second deadline. Never run
+`probe.mjs` directly or substitute a host-network execution.
+
+1. Strictly load [the trial configuration](config.toml) and the
+   [static model catalog](catalog.json). Read the effective metadata with `codex debug models`,
+   check the feature and MCP listings and require a fresh App Server inventory
+   with one server, six strict tools and no resources or templates.
+2. Use a separate disposable copy of the configuration with one extra local
+   provider. [The mock](probe.mjs) listens on 127.0.0.1:8448 **inside** the
+   new network namespace. It accepts just one bounded POST to `/v1/responses`
+   from the pinned CLI running the future command and objective. It checks
+   the model, catalog instructions, actual tool definitions and input schemas
+   in memory. It deliberately returns HTTP 400 without a completion or tool
+   call. Retries are disabled. Neither the raw request nor CLI logs are saved.
+
+Require launcher exit 0 and the JSON receipt for both phases. Only the
+deliberate mock refusal with CLI exit 1 and the matching failed-turn marker
+is accepted. Both owners must initialize, disconnect, clear controls and
+close without actions. Any other result stops qualification. Hosted unit
+tests use fixtures and do not run this local CLI probe.
+
+### Exact allowlist for this build
+
+| Surface | Permitted registration |
+| --- | --- |
+| Native functions | `list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource` |
+| Sole namespace `mcp__saracraft` | `collect_nearest_drop`, `come_to_commander`, `look_at_commander`, `observe`, `status`, `stop` with empty arguments |
+
+The pinned CLI [registers resource helpers with MCP](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/spec_plan.rs#L1554-L1602).
+They are acceptable only with the single resource-free server. The owner
+implements no resource access. Only the six gameplay tools should be used.
+The [request check](surface.mjs) rejects missing, duplicate, additional or
+changed registrations. This excludes shell, patch, planning, user input,
+Code Mode (including exec and wait), tool search, web, plugins and subagents.
+No Code Mode variant is qualified.
+
+[Model metadata can override feature flags](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/mod.rs#L82-L104).
+The 0.180.0 bundled `gpt-5.5` entry omits `tool_mode` and `multi_agent_version`
+and requests freeform patching. Inspect the bundled defaults with
+`codex debug models --bundled` in a clean environment. The reviewed
+[local catalog](https://developers.openai.com/codex/config-reference) pins
+one model, `gpt-5.5`, with `tool_mode = direct`, `multi_agent_version = disabled`,
+disabled shell and no patch tool. It supplies game-only instructions.
+Both stages require those effective selectors. The template also disables
+agents, both multi-agent features, planning and user input. Keep
+`--no-subagents` on the command line. The CLI warns about deprecated
+`multi_agent` and experimental `skip_host_skill_discovery`. The former
+remains false for the legacy fallback.
+
+The configuration, catalog, full tool definitions and executable digests
+are pinned in the test.
+Treat any build, policy, instructions, account, model or schema change as
+requiring new verification. Never refresh a digest merely to bypass a
+failure. The mock verifies the offline first request only. A real provider
+or account may impose other behavior. It proves neither account access
+nor authenticated tool selection.
+
+## Separately authorized trial
+
+Use the same [objective](objective.txt) for all three cases. The operator
+selects the fixture and Codex selects the tools and order. Do not supply
+a transcript, substitute scripted calls or use the mock provider.
 
 ## Before any login or model session
 
-1. Obtain approval for the isolation setup, the specific account and model,
+1. Obtain approval for the isolation setup, the specific account and `gpt-5.5`,
    sending the synthetic prompt and observations for inference, and the
    usage cap. Confirm local Codex access and enough included allowance in
    [Settings → Usage](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan).
@@ -28,8 +109,10 @@ the tools and order. Do not run the scripted client or supply a transcript.
    instructions, skills, plugins, shared daemons and production settings.
    Stage only the approved runtime and reviewed trial files. Install the
    [config](config.toml) read-only as `/home/game/.codex/config.toml`. Place
-   [relay.mjs](../relay.mjs), `objective.txt` and [inventory.mjs](inventory.mjs)
-   under `/opt/game`. Use Node 22.23.5 and Codex CLI 0.180.0 at
+   [relay.mjs](../relay.mjs), `catalog.json`, `objective.txt` and
+   [inventory.mjs](inventory.mjs) read-only under `/opt/game`. Never stage
+   the mock configuration, probe or owner in the authenticated
+   environment. Use Node 22.23.5 and Codex CLI 0.180.0 at
    `/usr/bin/node` and `/usr/bin/codex`. Recheck versions and file hashes.
 4. For each launch below, the supervisor exposes only the new socket inode
    at `/run/game/mcp.sock` in that namespace. After owner READY, allow
@@ -46,25 +129,30 @@ environment except the two home variables above and `PATH=/usr/bin`.
 Use an external supervisor with GNU timeout or an equivalent hard deadline.
 Keep command output private.
 
-## Check the tool surface without a model turn
+## Recheck the isolated trial environment without a model turn
 
 Run these checks before login and again after any policy or account change.
 
 ```sh
 codex --version
 codex app-server --strict-config --print-startup-config
+codex debug models
 codex features list
 codex mcp list --json
 ```
 
+Require the exact offline-verified files and executable, one effective
+`gpt-5.5` entry with the restricted metadata above, the built-in provider
+and no provider overrides, custom endpoints or alternate profiles.
 Require a single enabled `saracraft` stdio server, the configured executable,
 arguments and working directory, and no forwarded variables. Compare all
 feature states with the template. Reject unexpected servers, policies,
 hooks, instructions, model providers or active capabilities. Inspect the
 actual account restrictions before proceeding. On 0.180.0 use strict
-validation on App Server and exec only. The two list commands reject
+validation on App Server and exec only. The list commands reject
 the strict flag. Configuration listings alone do not establish the
-available tools.
+available tools. Do not redirect an authenticated request to a mock.
+If policy, catalog or tool parity cannot be established, stop.
 
 For each catalog check, start a fresh zero-effect owner **from the host
 checkout** with a new, nonexistent directory under a private parent.
@@ -89,7 +177,7 @@ a successful helper exit, a fresh owner INITIALIZED event and closure
 without ACTIVE. A cached catalog without a fresh handshake is insufficient.
 Any mismatch, timeout or unverified boundary stops the trial.
 
-**Inventory limit.** The catalog covers MCP. The [configuration reference](https://developers.openai.com/codex/config-reference)
+**Inventory limit.** App Server inventory covers MCP. The [configuration reference](https://developers.openai.com/codex/config-reference)
 says user opt-outs of `unified_exec` are ignored. This version can report
 it enabled even with `shell_tool = false`. Verify the shell gate itself,
 both multi-agent switches and the separate web, plugin, app, memory and
@@ -117,7 +205,7 @@ material inaccessible to the owner and out of logs.
 Use one [local CLI execution](https://developers.openai.com/codex/noninteractive)
 per scenario. It supports [MCP stdio](https://developers.openai.com/codex/mcp)
 directly and needs no [SDK](https://developers.openai.com/codex/sdk) dependency.
-Set `MODEL` to the approved, included model identifier. From the owner
+Do not substitute another model if the selected one is unavailable. From the owner
 terminal start a fresh instance for each case, replacing `present` with
 `absent` or `interrupt` and choosing a new directory each time.
 
@@ -130,7 +218,7 @@ the executive sandbox. Leave owner stdin open throughout.
 
 ```sh
 timeout --kill-after=2s 90s /usr/bin/codex exec --strict-config \
-  --model "${MODEL:?approved model required}" --cd /work --skip-git-repo-check \
+  --model gpt-5.5 --cd /work --skip-git-repo-check \
   --sandbox read-only --web-search disabled --no-subagents --no-read-memories \
   --ephemeral --json - < /opt/game/objective.txt
 ```
@@ -140,7 +228,9 @@ resumption. Each owner allows 30 seconds to initialize, up to 60 seconds
 of authority, 31 ordinary MCP requests plus one reserved STOP, and three
 attempted effects. Meter model usage separately against the approved
 included allowance and stop before billable usage.
-End the run on a limit, unexpected tool, transport loss or unsafe result.
+End the run on a limit, any call outside the six gameplay tools, transport
+loss or unsafe result. Authority starts at MCP initialization, before the
+first decision. Expiry before the required observation is inconclusive.
 Type STOP and press Enter in the **owner** terminal independent of Codex,
 or use Ctrl-C. Require CLOSED with `controlsCleared: true`, check the controller
 outcomes against tool results, and dispose of the isolated runtime after

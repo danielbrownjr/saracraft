@@ -76,8 +76,8 @@ async function fixture(t, scenario, options) {
   return { ...owner, ...client }
 }
 
-async function active(f) {
-  f.send(tool('active', collect))
+async function active(f, name = collect) {
+  f.send(tool('active', name))
   const bot = f.session.world.bot
   for (let i = 0; i < 100 && !bot.controlState.forward; i++) await wait(5)
   assert.equal(bot.controlState.forward, true)
@@ -164,6 +164,21 @@ test('inventory connection has no effects, and no restart can reuse a socket or 
   assert.equal(await restart.read(), null)
   await assert.rejects(startOwner({ directory: join(f.path, '..'), scenario: 'present' }), { code: 'EEXIST' })
   assert.deepEqual(f.session.events(), [])
+})
+
+test('a matching cancellation with null reason stops an active approach before the next frame', deadline, async t => {
+  const f = await fixture(t, 'interrupt')
+  const bot = f.session.world.bot
+  const start = bot.entity.position.clone()
+  await active(f, come)
+  f.send(frame(undefined, 'notifications/cancelled', { requestId: 'active', reason: null }) + tool('late', look))
+  assert.equal(await f.read(), null)
+  const receipt = await f.done
+  assert.equal(receipt.controlsCleared, true)
+  assert.equal(receipt.reason, 'CANCELLED')
+  assert.deepEqual(receipt.outcomes, [{ kind: 'comeHere', state: 'CANCELLED', reason: 'STOP' }])
+  interrupted(f.session, 'CANCELLED')
+  assert.deepEqual(bot.entity.position, start)
 })
 
 for (const cause of ['cancel', 'terminate', 'EOF', 'expiry', 'owner STOP']) {

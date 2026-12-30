@@ -1,14 +1,16 @@
 // Future operator preflight only. App Server discovery on an observation-only
 // disposable socket. No thread, turn, model prompt or gameplay tool call.
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
-const expected = ['collect_nearest_drop', 'come_to_commander', 'look_at_commander', 'observe', 'status', 'stop']
+export const expected = Object.freeze(['collect_nearest_drop', 'come_to_commander', 'look_at_commander', 'observe', 'status', 'stop'])
 
 function emptyInput(schema) {
   return schema?.type === 'object' && schema.additionalProperties === false &&
-    schema.properties && Object.keys(schema.properties).length === 0
+    Object.keys(schema).length === 3 && schema.properties && typeof schema.properties === 'object' &&
+    !Array.isArray(schema.properties) && Object.keys(schema.properties).length === 0
 }
 
 export function checkInventory(result) {
@@ -25,11 +27,12 @@ export function checkInventory(result) {
   }
 }
 
-async function inspect() {
+export async function inspect() {
   const child = spawn('/usr/bin/codex', ['app-server', '--strict-config', '--stdio'], {
     cwd: '/work', stdio: ['pipe', 'pipe', 'ignore'],
     env: { HOME: '/home/game', CODEX_HOME: '/home/game/.codex', PATH: '/usr/bin' }
   })
+  const closed = once(child, 'close').catch(() => [null])
   const output = createInterface({ input: child.stdout })
   child.on('error', () => output.close())
   child.stdin.on('error', () => output.close())
@@ -47,7 +50,6 @@ async function inspect() {
         send({ id: 2, method: 'mcpServerStatus/list', params: { detail: 'full' } })
       } else if (initialized && message.id === 2) {
         checkInventory(message.result)
-        console.log('MCP inventory verified:', ...expected)
         return
       } else break
     }
@@ -55,12 +57,18 @@ async function inspect() {
   } finally {
     child.stdin.end()
     output.close()
+    child.stdout.resume()
     // EOF asks App Server to release its own stdio relay. The supervisor
     // bounds the whole process group even if shutdown stalls.
+    const [code] = await closed
+    if (code !== 0) throw new Error('Inventory client failed')
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv[2] !== '--inventory-only') throw new Error('Requires --inventory-only')
-  inspect().catch(() => { console.error('Inventory unavailable or unexpected. Stop.'); process.exitCode = 1 })
+  inspect().then(() => console.log('MCP inventory verified:', ...expected)).catch(() => {
+    console.error('Inventory unavailable or unexpected. Stop.')
+    process.exitCode = 1
+  })
 }

@@ -60,7 +60,7 @@ accept. Socket access conveys the session capability. The relay only copies
 bytes and never retries. The empty directory remains after closure.
 Operating both programs under one user is suitable only for trusted mock
 clients. See the [separate trial procedure](trial/README.md) for executive
-isolation, the no-turn inventory check and the game-only objective.
+isolation, the credential-free first-request check and the game-only objective.
 
 The owner console writes bounded progress events to stderr. Type STOP
 and Enter or use Ctrl-C. Any console input, stdin EOF or SIGTERM asks the
@@ -120,7 +120,8 @@ are empty objects. Protocol errors and failed tool results are distinct.
 | `stop` | Revoke the session and request a halt |
 
 A matching `notifications/cancelled` revokes authority immediately and
-suppresses the cancelled response. Relay termination, client EOF and
+suppresses the cancelled response even if the reason or metadata is malformed.
+Duplicate members remain invalid. Relay termination, client EOF and
 socket loss fail closed. Controller halt and settlement run concurrently
 with limits of one and five seconds respectively. The owner bounds
 socket drain to 250 ms. No free-form chat, coordinates, raw packets,
