@@ -1,8 +1,8 @@
 {
   "models": [
     {
-      "slug": "gpt-5.5",
-      "display_name": "GPT-5.5",
+      "slug": "gpt-6.2-sol",
+      "display_name": "GPT-6.2-Sol",
       "supported_reasoning_levels": [],
       "visibility": "list",
       "priority": 1,

@@ -60,11 +60,11 @@ Code Mode (including exec and wait), tool search, web, plugins and subagents.
 No Code Mode variant is qualified.
 
 [Model metadata can override feature flags](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/mod.rs#L82-L104).
-The 0.180.0 bundled `gpt-5.5` entry omits `tool_mode` and `multi_agent_version`
-and requests freeform patching. Inspect the bundled defaults with
+The 0.180.0 bundled `gpt-6.2-sol` entry selects `code_mode_only`, multi-agent
+v2, unified execution and freeform patching. Inspect the bundled defaults with
 `codex debug models --bundled` in a clean environment. The reviewed
 [local catalog](https://developers.openai.com/codex/config-reference) pins
-one model, `gpt-5.5`, with `tool_mode = direct`, `multi_agent_version = disabled`,
+one model, `gpt-6.2-sol`, with `tool_mode = direct`, `multi_agent_version = disabled`,
 disabled shell and no patch tool. It supplies game-only instructions.
 Both stages require those effective selectors. The template also disables
 agents, both multi-agent features, planning and user input. Keep
@@ -88,11 +88,14 @@ a transcript, substitute scripted calls or use the mock provider.
 
 ## Before any login or model session
 
-1. Obtain approval for the isolation setup, the specific account and `gpt-5.5`,
+1. Obtain approval for the isolation setup, the specific account and `gpt-6.2-sol`,
    sending the synthetic prompt and observations for inference, and the
-   usage cap. Confirm local Codex access and enough included allowance in
+   usage cap. Before qualification, verify [model availability](https://developers.openai.com/codex/models)
+   in the intended account’s local Codex picker. The bundled and static catalogs
+   cannot establish entitlement. Confirm enough included allowance in
    [Settings → Usage](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan).
    Exclude credit spend, metered agreements, automatic top-ups and API keys.
+   Disabling automatic reload alone still allows [existing credit consumption](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business).
    Stop if entitlement, cost or data handling is unclear.
 2. Provision one disposable, unprivileged Linux sandbox with a distinct
    host UID and private PID, mount and network namespaces. Keep the owner
@@ -142,7 +145,7 @@ codex mcp list --json
 ```
 
 Require the exact offline-verified files and executable, one effective
-`gpt-5.5` entry with the restricted metadata above, the built-in provider
+`gpt-6.2-sol` entry with the restricted metadata above, the built-in provider
 and no provider overrides, custom endpoints or alternate profiles.
 Require a single enabled `saracraft` stdio server, the configured executable,
 arguments and working directory, and no forwarded variables. Compare all
@@ -218,7 +221,7 @@ the executive sandbox. Leave owner stdin open throughout.
 
 ```sh
 timeout --kill-after=2s 90s /usr/bin/codex exec --strict-config \
-  --model gpt-5.5 --cd /work --skip-git-repo-check \
+  --model gpt-6.2-sol --cd /work --skip-git-repo-check \
   --sandbox read-only --web-search disabled --no-subagents --no-read-memories \
   --ephemeral --json - < /opt/game/objective.txt
 ```

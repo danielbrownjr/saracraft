@@ -4,10 +4,10 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { expected } from './inventory.mjs'
 
-export const model = 'gpt-5.5'
+export const model = 'gpt-6.2-sol'
 export const sha256 = data => createHash('sha256').update(data).digest('hex')
-export const configHash = '97e15763f1d201f4c741fbba97a2aa8266bb2c2cac55891d3c220c6c596c04e2'
-export const catalogHash = 'c806fc9b93b863ad82e1b76d39bfb7e6449fcac20264a52743086495e6b3c215'
+export const configHash = 'dbe105f68331991ac34d81e425d862286583472eced66808e7ed31b3ce388873'
+export const catalogHash = '3e0cfbe934ac0c4df5a05a5f930dc9349e9ea7c1d8d63fecbbe40b95e720168c'
 
 // Never install the offline provider in a trial home. Restrict the only
 // difference between the two configurations to this non-retrying provider.
