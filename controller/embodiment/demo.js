@@ -1,7 +1,7 @@
 import { context, runScriptedAgent } from './agent.js'
 import { openSimulation } from './session.js'
 
-const owner = openSimulation({ actions: ['look_at_commander', 'collect_nearest_drop'], ttlMs: 10_000 })
+const owner = openSimulation({ actions: ['look_at_commander', 'collect_nearest_drop'], budget: 2, ttlMs: 10_000 })
 try {
   const trace = await runScriptedAgent(owner.exchange)
   console.log(JSON.stringify({ synthetic: true, context, trace }, null, 2))

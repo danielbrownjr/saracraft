@@ -1,6 +1,7 @@
 // In-memory input to enableMovement. No client, server, chat, credentials or
 // real path search. Only the trusted simulation driver can change this world.
 import { EventEmitter } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import { Vec3 } from 'vec3'
 import { SIMULATION_TARGET } from '../src/controller.js'
 
@@ -11,7 +12,7 @@ export function takeSimulationBinding(bot) {
   return bind
 }
 
-export function syntheticWorld(current, bind) {
+export function syntheticWorld(current, bind, { scenario, signal } = {}) {
   const bot = new EventEmitter()
   bindings.set(bot, bind)
   bot._client = new EventEmitter()
@@ -20,11 +21,17 @@ export function syntheticWorld(current, bind) {
   const drop = { id: 3, name: 'item', position: new Vec3(2, 64, 0),
     getDroppedItem: () => ({ name: 'oak_log', count: 1 }) }
   bot.players = { target: { uuid: SIMULATION_TARGET, entity: commander } }
-  bot.entities = { 1: bot.entity, 2: commander, 3: drop }
+  bot.entities = { 1: bot.entity, 2: commander }
+  if (scenario !== 'absent') bot.entities[3] = drop
   bot.health = 20
   const items = []
   bot.inventory = { items: () => items }
+  // A fixed interruption window for the owner. Revocation releases the timer
+  // immediately and every queued effect still checks the monotonic deadline.
+  const interrupt = scenario === 'interrupt'
+  const pause = () => delay(3000, true, { signal }).catch(() => false)
   bot.lookAt = async point => {
+    if (interrupt && !await pause()) return
     const delta = point.minus(bot.entity.position.offset(0, bot.entity.eyeHeight, 0))
     if (!current()) return
     bot.entity.yaw = Math.atan2(-delta.x, -delta.z)
@@ -49,11 +56,17 @@ export function syntheticWorld(current, bind) {
       if (goal && !current()) return
       this.goal = goal
       if (!goal) return
-      setImmediate(() => {
+      setImmediate(async () => {
         if (this.goal !== goal || !current()) return
         bot.emit('path_update', route(goal))
         bot.setControlState('forward', true)
         if (this.goal !== goal || !bot.controlState.forward || dynamic || !current()) return
+        if (interrupt) {
+          if (!await pause() || this.goal !== goal || !current()) return
+          // Pass through the movement guard again after the delay.
+          bot.setControlState('forward', true)
+          if (this.goal !== goal || !bot.controlState.forward || !current()) return
+        }
         const destination = new Vec3(goal.x, goal.y, goal.z)
         if (goal.rangeSq === 0) {
           bot.entity.position = destination
